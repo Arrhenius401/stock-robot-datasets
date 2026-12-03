@@ -19,7 +19,7 @@ target = root / "hs300-daily-interface-candidates.sqlite"
 source = "东方财富财报"
 loader = ConfigLoader()
 analyzer = FinancialAnalyzer()
-from settings import THRESHOLDS
+from settings import SETTINGS, THRESHOLDS
 
 thresholds = THRESHOLDS
 # 申万 2021 版修订说明第 17 页。旧代码用于当前计分模板匹配。
@@ -53,6 +53,10 @@ def financial_row(code, period, row):
 
 def build():
     history = json.loads((root / "sw-industry-coverage.json").read_bytes())["history"]
+    mapping_file = SETTINGS.get("historical_scoring_template")
+    mapping = json.loads((root / mapping_file).read_bytes()) if mapping_file else {}
+
+    roe_exceptions = SETTINGS.get("annual_roe_not_applicable", {})
     supplements_file = root / "eastmoney-announced-annual-roe.json"
     roe_supplements = json.loads(supplements_file.read_bytes()) if supplements_file.exists() else {}
     stats = Counter()
@@ -108,6 +112,8 @@ def build():
                 industry_code, industry = versions[index][2:] if index >= 0 else (None, None)
                 if industry is None:
                     industry = legacy_industry_for_template.get(industry_code)
+                    if code == mapping.get("code") and industry_code == mapping.get("historic_industry_code"):
+                        industry = mapping["scoring_template"]
                 if not period or not annual or not industry:
                     stats["missing_period_or_industry"] += 1
                     continue
@@ -137,8 +143,14 @@ def build():
                                     annual_roe=dict(value=roe / 100 if roe is not None else None,
                                                     period_start=f"{annual[:4]}-01-01", period_end=annual,
                                                     source=roe_source, basis="接口披露的完整年度加权 ROE"))
+                    exception = roe_exceptions.get(code, {}).get(annual)
+                    if roe is None and exception and exception["notice"] == reports[annual][0]:
+                        evidence["annual_roe"].update(status="not_applicable", source=exception["source"],
+                                                      basis="年报明确披露年度加权 ROE 不适用")
                     if index >= 0 and versions[index][3] is None:
                         evidence["historical_industry_code"] = industry_code
+                        if code == mapping.get("code") and industry_code == mapping.get("historic_industry_code"):
+                            evidence["industry_template_mapping"] = mapping
                     ctx = AnalysisContext(symbol=code, name=code, sw_industry=industry,
                                           financial_data=evidence["financial_data"],
                                           financial_scoring_facts={"annual_roe": evidence["annual_roe"]})

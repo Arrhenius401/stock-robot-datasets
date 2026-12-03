@@ -2,13 +2,14 @@
 
 import json
 import sqlite3
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from contextlib import closing
+from datetime import date, timedelta
 from functools import lru_cache
 from pathlib import Path
 
-from settings import BENCHMARK, HORIZONS, ROOT
+from settings import BENCHMARK, HORIZONS, ROOT, SETTINGS
 DATABASE = ROOT / "hs300-daily-interface-candidates.sqlite"
 ANNUAL_REPORT = "https://money.finance.sina.com.cn/corp/view/vCB_AllBulletinDetail.php?id=4398407&stockid=600074"
 
@@ -98,6 +99,47 @@ def collect_financial_issues(db):
             )
 
 
+
+@lru_cache(maxsize=8)
+def valid_history_days(market_code, field):
+    return sorted(
+        day for day, row in bars(market_code).items()
+        if row.get("tradestatus") == "1" and row.get("open") and row.get("close")
+        and row.get(field) and float(row[field]) > 0
+    )
+
+
+def collect_valuation_issues(db):
+    if not (SETTINGS.get("negative_valuation_proofs")
+            or SETTINGS.get("financial_version_policy") == "interface_disclosed"):
+        return
+    for row in db.execute("""
+        SELECT code, day, pe_ttm, pb_mrq, financial, technical, dividend_yield
+        FROM daily_model_eligibility
+        WHERE model_status='missing_score'
+        ORDER BY code, day
+    """):
+        code, day = row["code"], row["day"]
+        instrument = f"{'sh' if code.startswith('6') else 'sz'}.{code}"
+        start = (date.fromisoformat(day) - timedelta(days=365)).isoformat()
+        for field, raw_key, name in (("pe_ttm", "peTTM", "PE"), ("pb_mrq", "pbMRQ", "PB")):
+            value = row[field]
+            if value is None or value == 0:
+                yield code, day, field, instrument, "snapshot_unavailable", day, f"{name} 快照为空或为零"
+            elif value < 0:
+                yield (
+                    code, day, field, instrument, "negative_snapshot_signal_unavailable", day,
+                    f"{name} 快照为负，信号依据未齐，核验原披露及其他必需维度",
+                )
+            else:
+                dates = valid_history_days(instrument, raw_key)
+                n = bisect_right(dates, day) - bisect_left(dates, start)
+                if n < 120:
+                    yield (
+                        code, day, field, instrument, "history_shortfall", day,
+                        f"近 365 天有效正值 {n} 个，最低需要 120 个",
+                    )
+
 def main():
     if not DATABASE.is_file():
         raise FileNotFoundError(DATABASE)
@@ -113,7 +155,7 @@ def main():
             ) WITHOUT ROWID
         """)
         db.execute("DELETE FROM daily_data_exclusions")
-        for collect in (collect_price_issues, collect_financial_issues):
+        for collect in (collect_price_issues, collect_financial_issues, collect_valuation_issues):
             db.executemany("INSERT INTO daily_data_exclusions VALUES(?,?,?,?,?,?,?)", collect(db))
         counts = db.execute("""
             SELECT DISTINCT m.model_status, e.status, e.code, e.day

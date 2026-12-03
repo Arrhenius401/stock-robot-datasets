@@ -8,6 +8,8 @@ from settings import HOLDOUT_START, HORIZONS, SETTINGS
 missing_labels = " OR ".join(f"s.excess_{h} IS NULL" for h in HORIZONS)
 latest_endpoint = f"end_{HORIZONS[-1]}"
 interface_mode = True
+use_interface_values = SETTINGS.get("financial_version_policy") == "interface_disclosed"
+show_timing = use_interface_values or bool(SETTINGS.get("negative_valuation_proofs"))
 DB = ROOT / ("hs300-daily-interface-candidates.sqlite" if interface_mode else "hs300-daily-candidates.sqlite")
 with sqlite3.connect(DB) as db:
     db.row_factory = sqlite3.Row
@@ -42,6 +44,41 @@ with sqlite3.connect(DB) as db:
            END AS model_status
     FROM daily_release_audit a LEFT JOIN verified_daily_dividend_yields y USING(code,day);
     """)
+    # 每份快照只解析一次日期，逐日检查复用结构化摘要。
+    db.executescript("""
+        DROP TABLE IF EXISTS financial_snapshot_timing;
+        CREATE TABLE financial_snapshot_timing (
+            snapshot_id TEXT PRIMARY KEY,
+            latest_notice TEXT,
+            latest_update TEXT,
+            has_unknown_update INTEGER NOT NULL
+        ) WITHOUT ROWID;
+        INSERT INTO financial_snapshot_timing
+        SELECT s.id, max(json_extract(q.value, '$.notice')),
+               max(json_extract(q.value, '$.update')),
+               count(CASE WHEN q.key IS NOT NULL AND
+                   coalesce(json_extract(q.value, '$.update'), '') = '' THEN 1 END) > 0
+        FROM interface_financial_snapshots s
+        LEFT JOIN json_each(s.payload, '$.dates') q
+        GROUP BY s.id;
+    """)
+    if show_timing:
+        db.executescript("""
+            DROP VIEW IF EXISTS daily_point_in_time_eligibility;
+            CREATE VIEW daily_point_in_time_eligibility AS
+            SELECT m.code, m.day, m.split,
+                   CASE
+                     WHEN m.model_status <> 'eligible' THEN m.model_status
+                     WHEN f.snapshot_id IS NULL THEN 'financial_version_unavailable'
+                     WHEN t.has_unknown_update OR t.latest_update >= m.day THEN 'financial_version_unavailable'
+                     ELSE 'eligible'
+                   END AS point_in_time_status,
+                   m.model_status AS candidate_status
+            FROM daily_model_eligibility m
+            LEFT JOIN interface_financial_days f USING(code,day)
+            LEFT JOIN financial_snapshot_timing t ON t.snapshot_id=f.snapshot_id
+            WHERE m.can_open_position;
+        """)
     coverage = [dict(row) for row in db.execute(f"""
         SELECT substr(day,1,4) AS year, count(*) AS rows,
                sum(missing_scores OR final IS NULL OR signal IS NULL) AS missing_scores,
@@ -71,9 +108,8 @@ with sqlite3.connect(DB) as db:
         """).fetchone()[0] == 0
         assert db.execute("""
             SELECT count(*) FROM interface_financial_days d
-            JOIN interface_financial_snapshots s ON s.id=d.snapshot_id
-            JOIN json_each(s.payload, '$.dates') dates
-            WHERE json_extract(dates.value, '$.notice') >= d.day
+            JOIN financial_snapshot_timing t USING(snapshot_id)
+            WHERE t.latest_notice >= d.day
         """).fetchone()[0] == 0
     else:
         assert db.execute("""
@@ -113,10 +149,12 @@ with sqlite3.connect(DB) as db:
     groups = {(r["split"], r["model_status"]): r["rows"] for r in model_status}
     missing_financial = sum(n for (_, status), n in groups.items() if status == "missing_score")
     missing_dividend = sum(n for (_, status), n in groups.items() if status == "missing_dividend_yield")
-    blockers = ["财报披露日尚未与报告实际采用的财务来源对齐"]
-    if missing_financial:
+    blockers = ([] if use_interface_values else ["后续更新的结构化财务字段尚缺历史版本核验"]
+                if SETTINGS.get("negative_valuation_proofs") else
+                ["财报披露日尚未与报告实际采用的财务来源对齐"])
+    if missing_financial and not use_interface_values:
         blockers.append("接口财务字段及逐日评分覆盖" if interface_mode else "历史财务原文及逐日评分覆盖")
-    if missing_dividend:
+    if missing_dividend and not use_interface_values:
         blockers.append("已评分样本缺少可核验股息率")
     if not all(groups.get((split, "eligible")) for split in ("development","holdout")):
         blockers.append("开发集或留出集为空")
@@ -138,13 +176,16 @@ with sqlite3.connect(DB) as db:
         report["eligible_with_later_updates"] = dict(db.execute("""
             SELECT model.split, count(*) FROM daily_model_eligibility model
             JOIN interface_financial_days d USING(code,day)
-            JOIN interface_financial_snapshots s ON s.id=d.snapshot_id
-            WHERE model.model_status='eligible' AND EXISTS (
-                SELECT 1 FROM json_each(s.payload, '$.dates') dates
-                WHERE json_extract(dates.value, '$.update') >= d.day
-            ) GROUP BY model.split
+            JOIN financial_snapshot_timing t USING(snapshot_id)
+            WHERE model.model_status='eligible' AND t.latest_update >= d.day
+            GROUP BY model.split
         """).fetchall())
         report["financial_availability"] = json.loads((ROOT / "interface-financial-coverage.json").read_bytes())
+    if show_timing:
+        report["point_in_time_eligibility"] = [dict(r) for r in db.execute("""
+            SELECT split, point_in_time_status AS status, count(*) AS rows
+            FROM daily_point_in_time_eligibility GROUP BY 1, 2 ORDER BY 1, 2
+        """)]
     out = ROOT / ("hs300-daily-interface-release-audit.json" if interface_mode else "hs300-daily-release-audit.json")
     temp = out.with_suffix(".part")
     temp.write_text(json.dumps(report,ensure_ascii=False,indent=2)+"\n", encoding="utf8")

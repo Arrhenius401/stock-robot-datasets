@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from time import perf_counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import date
@@ -183,6 +184,7 @@ def main():
     parser.add_argument("--cache", type=Path, default=LOCAL / "cache")
     parser.add_argument("--model-src", type=Path, default=LOCAL / "model/src")
     parser.add_argument("--baseline", type=Path, default=LOCAL / "baseline" / DB_NAME)
+    parser.add_argument("--reuse-scores-from", type=Path, help="从已有构建按输入指纹增量复用评分")
     parser.add_argument("--score-workers", type=int, choices=range(1, 9), default=1)
     parser.add_argument("--date", action="append", default=[], help="历史成分快照日期，可重复")
     parser.add_argument("--refresh", action="store_true", help="重新拉取现有行情、财务和分红缓存")
@@ -238,6 +240,16 @@ def main():
             print(f"缺少 {len(missing)} 个缓存文件：{', '.join(missing[:12])}", file=sys.stderr)
             return 1
         return 0
+    if args.reuse_scores_from is not None:
+        previous = args.reuse_scores_from.resolve()
+        if not previous.is_file():
+            raise FileNotFoundError(previous)
+        with closing(read_db(previous)) as cached:
+            for table in ("verified_daily_scores", "verified_daily_dividend_yields", "verified_daily_score_inputs"):
+                cached.execute(f"SELECT * FROM {table} LIMIT 0")
+        env["DATASET_REUSE_DB"] = str(previous)
+    else:
+        env.pop("DATASET_REUSE_DB", None)
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="build-", dir=output))
@@ -247,10 +259,15 @@ def main():
     input_hashes = folder_manifest(work)
     write_json(work / "sources.json", {"inputs": input_hashes, "model_files": source_hashes})
     env["DATASET_WORK"] = str(work)
+    elapsed = {}
     for stage in STAGES:
+        started = perf_counter()
         run(stage, env, offline=True)
+        elapsed[stage] = round(perf_counter() - started, 3)
         if stage == "build-interface-financial.py":
+            started = perf_counter()
             score(work, env, args.score_workers)
+            elapsed["score"] = round(perf_counter() - started, 3)
     database = work / DB_NAME
     with closing(read_db(database)) as db:
         if db.execute("PRAGMA quick_check").fetchone() != ("ok",):
@@ -266,6 +283,7 @@ def main():
                 "dependencies": {name: metadata.version(name) for name in
                                  ("akshare", "numpy", "pandas", "pydantic", "PyYAML")},
                 "source_manifest_sha256": fingerprint(work / "sources.json")}
+    manifest["stage_seconds"] = elapsed
     if args.action == "reproduce":
         manifest["baseline_sha256"] = fingerprint(args.baseline)
         manifest["comparison"] = compare(args.baseline, database)

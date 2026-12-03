@@ -1,5 +1,6 @@
 import bisect,csv,hashlib,json,sqlite3,sys
 import os
+from importlib import metadata
 from collections import defaultdict,Counter
 from datetime import date,datetime,timedelta
 from pathlib import Path
@@ -35,7 +36,11 @@ def scored_price_history(code, market_code):
         dates.append(day)
         price_data.append(PriceData(symbol=code, trade_date=day, open=row["open"], high=row["high"],
                                    low=row["low"], close=row["close"], volume=int(float(row["volume"]))))
-    return quote, dates, price_data
+    row_hashes = b"".join(
+        hashlib.sha256(json.dumps(quote[day], sort_keys=True).encode("utf8")).digest()
+        for day in dates
+    )
+    return quote, dates, price_data, row_hashes
 
 def number(v):
  return float(v) if v not in ("",None) else None
@@ -65,8 +70,13 @@ for proof in read(prelisting_evidence) if prelisting_evidence.exists() else []:
         raise ValueError(f"上市前分红记录与证据不一致 {code}")
     records.remove(matches[0])
 
-from settings import MODEL_SRC, THRESHOLDS
+from settings import MODEL_SRC, SETTINGS, THRESHOLDS
 
+use_interface_values = SETTINGS.get("financial_version_policy") == "interface_disclosed"
+use_short_history = bool(SETTINGS.get("listing_history_scoring"))
+listing_dates = {row["code"]: row.get("ipoDate") or None for row in read(root / "baostock-listing.json")} if use_short_history else {}
+proof_file = SETTINGS.get("negative_valuation_proofs")
+negative_proofs = read(root / proof_file) if proof_file else {}
 settings=SignalConfig(thresholds=THRESHOLDS)
 loader=ConfigLoader()
 modules=(FinancialAnalyzer(),TechnicalAnalyzer(),ValuationAnalyzer())
@@ -79,18 +89,76 @@ for folder in ("analysis", "data", "report", "utils"):
         if path.is_file() and path.suffix in (".py", ".yaml"):
             implementation.update(path.relative_to(source_root).as_posix().encode())
             implementation.update(hashlib.sha256(path.read_bytes()).digest())
+for package in ("numpy", "pandas", "pydantic", "PyYAML"):
+    implementation.update(f"{package}={metadata.version(package)}".encode())
 implementation_sha = implementation.hexdigest()
 
+@lru_cache(maxsize=8)
+def price_observed_days(code, market_code):
+    return sorted(scored_price_history(code, market_code)[0])
+
+
 @lru_cache(maxsize=553)
-def price_source_sha(market_code):
-    return hashlib.sha256((root / "daily" / (market_code + ".json")).read_bytes()).hexdigest()
+def financial_source_sha(code):
+    path = root / "eastmoney-financial-snapshots" / f"{code}.json"
+    return hashlib.sha256(path.read_bytes()).digest() if path.is_file() else b""
+
+
+@lru_cache(maxsize=8)
+def financial_records(code):
+    f = root / "eastmoney-financial-snapshots" / f"{code}.json"
+    return {r["REPORT_DATE"][:10]: r for r in read(f) if r.get("REPORT_DATE")}
+
+
+def negative_facts(code, date_key, period, valuation):
+    if not (use_interface_values or proof_file) or not any(v is not None and v < 0 for v in (valuation.pe_ttm, valuation.pb)):
+        return {}
+    reports = financial_records(code)
+    results = {}
+    field_proofs = negative_proofs.get(code, {})
+    for metric, field, current in (
+        ("pe_ttm", "PARENTNETPROFIT", valuation.pe_ttm),
+        ("pb", "TOTAL_EQUITY_PK", valuation.pb),
+    ):
+        if current is None or current >= 0:
+            continue
+        periods = [period]
+        if metric == "pe_ttm" and not period.endswith("12-31"):
+            preceding = str(int(period[:4]) - 1)
+            periods.extend((f"{preceding}-12-31", preceding + period[4:]))
+        facts = []
+        for key in periods:
+            raw = reports.get(key, {})
+            notice = str(raw.get("NOTICE_DATE") or "")[:10]
+            update = str(raw.get("UPDATE_DATE") or "")[:10]
+            point = field_proofs.get(key, {})
+            if raw.get("CURRENCY") != "CNY" or not key < notice < date_key:
+                break
+            if use_interface_values and raw.get(field) is not None:
+                facts.append((float(raw[field]), notice, f"结构化记录 {key}"))
+            elif field in point and point.get("disclosed") == notice and point.get("announcement"):
+                facts.append((float(point[field]), notice, point["announcement"]))
+            elif notice <= update < date_key and raw.get(field) is not None:
+                facts.append((float(raw[field]), update, f"结构化记录 {key}"))
+            else:
+                break
+        if len(facts) != len(periods):
+            continue
+        values = [fact[0] for fact in facts]
+        amount = values[0] if len(values) == 1 else values[0] + values[1] - values[2]
+        if amount < 0:
+            results[metric] = {"value": amount, "as_of": date_key,
+                               "available_on": max(fact[1] for fact in facts),
+                               "source": "东财 " + " / ".join(fact[2] for fact in facts)}
+    return results
+
 
 zone=ZoneInfo("Asia/Shanghai")
 interface_mode = os.environ.get("STOCK_ROBOT_INTERFACE_DATASET") == "1"
 selected_codes = set(filter(None, os.environ.get("STOCK_ROBOT_RESCORE_CODES", "").split(",")))
 database = "hs300-daily-interface-candidates.sqlite" if interface_mode else "hs300-daily-candidates.sqlite"
 score_db = os.environ.get("DATASET_SCORE_DB")
-with sqlite3.connect(score_db or root/database) as db:
+with sqlite3.connect(score_db or root/database, uri=True) as db:
  codes = {
     code: f"{'sh' if code.startswith('6') else 'sz'}.{code}"
     for (code,) in db.execute("SELECT DISTINCT code FROM daily_samples WHERE can_open_position")
@@ -102,6 +170,14 @@ with sqlite3.connect(score_db or root/database) as db:
  code TEXT, day TEXT, dividend_yield REAL, PRIMARY KEY(code,day)) WITHOUT ROWID""")
  db.execute("""CREATE TABLE IF NOT EXISTS verified_daily_score_inputs (
  code TEXT, day TEXT, input_sha TEXT NOT NULL, PRIMARY KEY(code,day)) WITHOUT ROWID""")
+ reuse_db = os.environ.get("DATASET_REUSE_DB")
+ if reuse_db:
+    db.execute("ATTACH DATABASE ? AS previous", (Path(reuse_db).resolve().as_uri() + "?mode=ro",))
+    for table in ("verified_daily_scores", "verified_daily_dividend_yields", "verified_daily_score_inputs"):
+        db.execute(f"""INSERT OR IGNORE INTO main.{table}
+            SELECT p.* FROM verified_daily_financial f JOIN previous.{table} p USING(code, day)""")
+    db.commit()
+    db.execute("DETACH DATABASE previous")
  db.execute("BEGIN IMMEDIATE")
  for table in ("verified_daily_scores", "verified_daily_dividend_yields", "verified_daily_score_inputs"):
     db.execute(f"""DELETE FROM {table} AS output WHERE NOT EXISTS (
@@ -130,30 +206,50 @@ with sqlite3.connect(score_db or root/database) as db:
     model_context = AnalysisContext(symbol=code, name=code, sw_industry=industry)
     load_stock_scoring_config(model_context, loader)
     model = stock_model_identity(model_context, settings.thresholds)
-    group_input = json.dumps([implementation_sha, model["fingerprint"], item, price_source_sha(codes[code]),
-                              dividend_records.get(code)], sort_keys=True, ensure_ascii=False)
-    input_sha = hashlib.sha256(group_input.encode("utf8")).hexdigest()
+    group_input = json.dumps([implementation_sha, model["fingerprint"], item,
+                              dividend_records.get(code), negative_proofs.get(code), use_interface_values,
+                              listing_dates.get(codes[code])], sort_keys=True, ensure_ascii=False)
+    group_hash = hashlib.sha256(group_input.encode("utf8")).digest()
+    prices, trade_days, price_rows, row_hashes = scored_price_history(code, codes[code])
+    financial_result = None
     for day, expected, old_sha, has_outputs in days:
         assert model["fingerprint"] == expected
         models[expected] = model
+        cutoff = date.fromisoformat(day)
+        begin = cutoff - timedelta(days=365)
+        left = bisect.bisect_left(trade_days, begin.isoformat())
+        right = bisect.bisect_right(trade_days, day)
+        current = prices[day] if right > left and trade_days[right-1] == day else {}
+        fingerprint = hashlib.sha256(group_hash)
+        fingerprint.update(row_hashes[left * 32:right * 32])
+        # 原始日期覆盖用于判断估值缺口，包含非交易日状态的接口记录。
+        if use_short_history:
+            observed_days = price_observed_days(code, codes[code])
+            start = max(listing_dates.get(codes[code]) or begin.isoformat(), begin.isoformat())
+            first = bisect.bisect_left(observed_days, start)
+            last = bisect.bisect_right(observed_days, day)
+            fingerprint.update("|".join(observed_days[first:last]).encode())
+        if (number(current.get("peTTM")) or 0) < 0 or (number(current.get("pbMRQ")) or 0) < 0:
+            fingerprint.update(financial_source_sha(code))
+        input_sha = fingerprint.hexdigest()
         if old_sha == input_sha and has_outputs:
             cached += 1
             continue
-        prices, trade_days, price_rows = scored_price_history(code, codes[code])
-        cutoff=date.fromisoformat(day)
-        begin=cutoff-timedelta(days=365)
-        left=bisect.bisect_left(trade_days,begin.isoformat())
-        right=bisect.bisect_right(trade_days,day)
-        history=price_rows[left:right]
-        selected={d:prices[d] for d in trade_days[left:right]}
-        current=selected.get(day,{})
+        history = price_rows[left:right]
+        selected = {d: prices[d] for d in trade_days[left:right]}
         close = number(current.get("close"))
         records = dividend_records.get(code)
         dy = (
             a_share_dividend_yield_from_records(records, as_of=cutoff, close=close).value
             if records is not None and close is not None and close > 0 else None
         )
-        val=ValuationData(symbol=code,date=cutoff,pe_ttm=number(current.get("peTTM")),pb=number(current.get("pbMRQ")),
+        listed = listing_dates.get(codes[code])
+        observed = []
+        if listed and current and number(current.get("peTTM")) and number(current.get("pbMRQ")):
+            if any(sum(1 for bar in selected.values() if (number(bar.get(field)) or 0) > 0) < 120
+                   for field in ("peTTM", "pbMRQ")):
+                observed = observed_days[first:last]
+        val=ValuationData(listing_date=listed, observed_valuation_dates=observed, symbol=code,date=cutoff,pe_ttm=number(current.get("peTTM")),pb=number(current.get("pbMRQ")),
            pe_as_of=cutoff,pb_as_of=cutoff,history_source="BaoStock 日频估值",
            pe_history={k:b["peTTM"] for k,b in selected.items() if number(b.get("peTTM"))},
            pb_history={k:b["pbMRQ"] for k,b in selected.items() if number(b.get("pbMRQ"))},
@@ -162,13 +258,18 @@ with sqlite3.connect(score_db or root/database) as db:
         ctx=AnalysisContext(symbol=code,name=code,sw_industry=industry,collected_at=datetime.combine(cutoff,datetime.min.time(),tzinfo=zone),
                             price_data=history,valuation_data=val,financial_data=item["financial_data"],
                             financial_scoring_facts={"annual_roe":item["annual_roe"]})
+        if facts := negative_facts(code, day, item.get("latest_period"), val):
+            ctx.financial_scoring_facts["negative_valuation"] = facts
         ctx.sufficiency.financial=DimensionSufficiency(level="partial")
         ctx.sufficiency.price=DimensionSufficiency(level="sufficient" if len(history)>=60 and current else "partial",sample_count=len(history))
         ValuationEnricher._enrich_measured(ctx,"a-shares")
         db.execute("INSERT OR REPLACE INTO verified_daily_dividend_yields VALUES(?,?,?)",
                    (code,day,a_share_scoring_yield(ctx)))
         config=load_stock_scoring_config(ctx,loader)
-        results=[m.analyze(ctx,config) for m in modules]
+        if financial_result is None or not interface_mode:
+            financial_ctx = ctx.model_copy(update={"valuation_data": None})
+            financial_result = modules[0].analyze(financial_ctx, config)
+        results = [financial_result, *(module.analyze(ctx, config) for module in modules[1:])]
         summary,quality,signal=assess_report_signal(ctx,results,settings)
         model=quality["quant_model"]
         assert model["fingerprint"]==expected
