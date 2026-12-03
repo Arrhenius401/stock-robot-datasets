@@ -1,0 +1,106 @@
+diff --git a/src/analysis/config_loader.py b/src/analysis/config_loader.py
+index a1e015f..c08d6cc 100644
+--- a/src/analysis/config_loader.py
++++ b/src/analysis/config_loader.py
+@@ -42,7 +42,11 @@ class ConfigLoader:
+                 config["meta"]["strategy_key"] = "BankScorer" if "银行" in industry else "NonBankFinancialScorer"
+             return config
+         if ctx.market != "hk":
+-            return self.load(ctx.sw_industry)
++            config = self.load(ctx.sw_industry)
++            if ctx.market == "a-shares" and config["meta"]["strategy_key"] == "RealEstateScorer":
++                config = deepcopy(config)
++                config["financial"]["debt_ratio"]["enabled"] = False
++            return config
+         data = ctx.industry_data
+         sector, industry = (data.industry, data.sector) if data else ("", "")
+         if not sector or not industry:
+diff --git a/src/analysis/scorers/real_estate.py b/src/analysis/scorers/real_estate.py
+index 7011320..dfdffdc 100644
+--- a/src/analysis/scorers/real_estate.py
++++ b/src/analysis/scorers/real_estate.py
+@@ -1,8 +1,17 @@
+ """房地产计分器 — 有息负债口径"""
+ from analysis.scorers.general import GeneralScorer
++from data.schemas import AnalysisContext
+ 
+ 
+ class RealEstateScorer(GeneralScorer):
++    def score_financial(self, ctx: AnalysisContext) -> tuple[float | None, str, list[str]]:
++        score, detail, flags = super().score_financial(ctx)
++        if not self.config["financial"]["debt_ratio"]["enabled"]:
++            detail = f"{self._industry_note()} {detail}"
++        return score, detail, flags
++
+     def _industry_note(self) -> str:
++        if not self.config["financial"]["debt_ratio"]["enabled"]:
++            return "有息负债仅供展示，专项数据暂未接入。"
+         return ("房地产行业采用有息负债口径评估偿债风险，"
+                 "不直接使用通用总资产负债率一刀切评判。")
+diff --git a/src/data/dividend_yield.py b/src/data/dividend_yield.py
+index 428b5f0..dee5edd 100644
+--- a/src/data/dividend_yield.py
++++ b/src/data/dividend_yield.py
+@@ -39,21 +39,48 @@ def _date(value: Any) -> date | None:
+         return None
+ 
+ 
++_STOCK_ONLY = re.compile(r"10(?:[送转]\d+(?:\.\d+)?股?)+")
++
+ A_TTM_BASIS = "近12个月已实施且除息的每股现金分红／不复权收盘价"
+ 
+ 
++def a_share_dividend_records(symbol: str) -> list[dict[str, Any]]:
++    """区分东财明确无记录和接口失败。"""
++    try:
++        frame: Any = ak.stock_fhps_detail_em(symbol=symbol)
++    except (KeyError, TypeError, ValueError):
++        response = requests.get(
++            "https://datacenter-web.eastmoney.com/api/data/v1/get",
++            params={
++                "reportName": "RPT_SHAREBONUS_DET", "columns": "ALL", "source": "WEB", "client": "WEB",
++                "pageSize": "1", "filter": f'(SECURITY_CODE="{symbol}")',
++            },
++            timeout=10,
++        )
++        response.raise_for_status()
++        payload = response.json()
++        if payload.get("code") == 9201 and payload.get("message") == "返回数据为空":
++            return []
++        raise
++    return frame.to_dict("records")
++
++
+ def a_share_dividend_yield(symbol: str, *, as_of: date, close: float | None) -> DividendYield:
+     """用除息日过滤已实施方案，东财现金分红比例为每十股金额。"""
+     if close is None or close <= 0:
+         return DividendYield(None, None, A_SOURCE, "", "缺少不复权收盘价")
+     try:
+-        frame: Any = ak.stock_fhps_detail_em(symbol=symbol)
+-        rows = frame.to_dict("records")
++        rows = a_share_dividend_records(symbol)
+     except Exception as error:  # noqa: BLE001 — 第三方分红接口边界
+         logger.warning("A 股股息率获取失败 %s: %s", symbol, type(error).__name__)
+         return DividendYield(None, None, A_SOURCE, "", "东财分红送配暂不可用")
+-    if not rows:
+-        return DividendYield(None, None, A_SOURCE, "", "缺少可核验的分红记录")
++    return a_share_dividend_yield_from_records(rows, as_of=as_of, close=close)
++
++
++def a_share_dividend_yield_from_records(
++    rows: list[dict[str, Any]], *, as_of: date, close: float,
++) -> DividendYield:
++    """以同一计算口径处理正式报告和缓存的历史分红明细。"""
+     try:
+         start = as_of.replace(year=as_of.year - 1)
+     except ValueError:
+@@ -63,6 +90,9 @@ def a_share_dividend_yield(symbol: str, *, as_of: date, close: float | None) ->
+         if str(row.get("方案进度") or "").strip() != "实施分配":
+             continue
+         cash = finite_number(row.get("现金分红-现金分红比例"))
++        description = str(row.get("现金分红-现金分红比例描述") or "").strip()
++        if cash is None and _STOCK_ONLY.fullmatch(description):
++            cash = 0.0
+         day = _date(row.get("除权除息日"))
+         if (day is None and cash != 0) or (day is not None and start < day <= as_of and cash is None):
+             return DividendYield(None, None, A_SOURCE, "", "已实施方案的现金金额或除息日不完整")

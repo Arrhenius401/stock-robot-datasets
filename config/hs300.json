@@ -1,0 +1,20 @@
+{
+  "start": "2018-01-01",
+  "end": "2025-12-31",
+  "holdout_start": "2025-01-01",
+  "quote_start": "2017-01-01",
+  "quote_end": "2026-04-30",
+  "financial_start": "2016-01-01",
+  "benchmark": "sh.000300",
+  "membership": "csi300_membership_intervals.csv",
+  "horizons": [
+    20,
+    40,
+    60
+  ],
+  "thresholds": {
+    "attack": 7,
+    "watch": 4
+  },
+  "reference_hs300": true
+}

@@ -1,0 +1,154 @@
+import json
+import sqlite3
+from pathlib import Path
+
+from settings import ROOT
+from settings import HOLDOUT_START, HORIZONS, SETTINGS
+
+missing_labels = " OR ".join(f"s.excess_{h} IS NULL" for h in HORIZONS)
+latest_endpoint = f"end_{HORIZONS[-1]}"
+interface_mode = True
+DB = ROOT / ("hs300-daily-interface-candidates.sqlite" if interface_mode else "hs300-daily-candidates.sqlite")
+with sqlite3.connect(DB) as db:
+    db.row_factory = sqlite3.Row
+    db.executescript(f"""
+    DROP VIEW IF EXISTS daily_release_audit;
+    CREATE VIEW daily_release_audit AS
+    SELECT s.*, v.financial,v.technical,v.valuation,v.final,v.signal,v.fingerprint,
+           c.latest_report_period,c.latest_report_date,
+           (v.financial IS NULL OR v.technical IS NULL OR v.valuation IS NULL OR v.fingerprint IS NULL) AS missing_scores,
+           ({missing_labels}) AS missing_labels
+    FROM daily_samples s LEFT JOIN verified_daily_scores v USING(code,day)
+    LEFT JOIN daily_financial_catalog c USING(code,day);
+    DROP VIEW IF EXISTS daily_fixed_window_eligibility;
+    CREATE VIEW daily_fixed_window_eligibility AS
+    SELECT code,day,split,can_open_position,
+           CASE WHEN next_open IS NULL THEN 'next_open_unavailable'
+                WHEN missing_labels THEN 'window_close_unavailable'
+                ELSE 'complete' END AS label_status
+    FROM daily_release_audit;
+    DROP VIEW IF EXISTS daily_model_eligibility;
+    CREATE VIEW daily_model_eligibility AS
+    SELECT a.*, y.dividend_yield,
+           CASE
+              WHEN NOT can_open_position THEN 'outside_pool'
+              WHEN missing_labels THEN 'missing_label'
+              WHEN signal_close IS NULL THEN 'signal_close_unavailable'
+              WHEN split = 'development' AND {latest_endpoint}  >= '{HOLDOUT_START}'
+                   THEN 'overlaps_holdout'
+              WHEN missing_scores OR final IS NULL OR signal IS NULL THEN 'missing_score'
+              WHEN y.dividend_yield IS NULL THEN 'missing_dividend_yield'
+              ELSE 'eligible'
+           END AS model_status
+    FROM daily_release_audit a LEFT JOIN verified_daily_dividend_yields y USING(code,day);
+    """)
+    coverage = [dict(row) for row in db.execute(f"""
+        SELECT substr(day,1,4) AS year, count(*) AS rows,
+               sum(missing_scores OR final IS NULL OR signal IS NULL) AS missing_scores,
+               sum(missing_labels) AS missing_labels,
+               sum(signal_close IS NULL) AS missing_signal_close,
+               sum(NOT missing_scores AND final IS NOT NULL AND signal IS NOT NULL AND NOT missing_labels) AS both_complete,
+               sum(split='development' AND {latest_endpoint} >= ?) AS crosses_holdout,
+               sum(model_status='eligible') AS model_eligible
+        FROM daily_model_eligibility WHERE can_open_position GROUP BY 1 ORDER BY 1
+    """, (HOLDOUT_START,))]
+    label_status = dict(db.execute("""
+        SELECT label_status,count(*) FROM daily_fixed_window_eligibility WHERE can_open_position GROUP BY 1
+    """).fetchall())
+    model_status = [dict(row) for row in db.execute("""
+        SELECT split,model_status,count(*) AS rows FROM daily_model_eligibility WHERE can_open_position GROUP BY 1,2
+    """)]
+    assert sum(r["rows"] for r in coverage) == sum(label_status.values())
+    assert db.execute(f"""
+        SELECT count(*) FROM daily_model_eligibility
+        WHERE model_status='eligible' AND split='development'
+          AND {latest_endpoint} >= ?
+    """, (HOLDOUT_START,)).fetchone()[0] == 0
+    if interface_mode:
+        assert db.execute("""
+            SELECT count(*) FROM verified_daily_financial
+            WHERE source <> '东方财富财报' OR disclosure_day >= day
+        """).fetchone()[0] == 0
+        assert db.execute("""
+            SELECT count(*) FROM interface_financial_days d
+            JOIN interface_financial_snapshots s ON s.id=d.snapshot_id
+            JOIN json_each(s.payload, '$.dates') dates
+            WHERE json_extract(dates.value, '$.notice') >= d.day
+        """).fetchone()[0] == 0
+    else:
+        assert db.execute("""
+            SELECT latest_report_period,latest_report_date FROM daily_financial_catalog
+            WHERE code='000001' AND day='2022-04-28'
+        """).fetchone()[:] == ("2022-03-31", "2022-04-27")
+        assert db.execute("""
+            SELECT count(*) FROM verified_daily_financial
+            WHERE code='000001' AND disclosure_day='2022-03-10' AND day>'2022-04-27'
+        """).fetchone()[0] == 0
+    assert db.execute("""
+        SELECT count(*) FROM daily_model_eligibility
+        WHERE model_status='eligible'
+          AND (signal_close IS NULL OR next_open IS NULL OR missing_labels OR missing_scores OR dividend_yield IS NULL)
+    """).fetchone()[0] == 0
+    if not interface_mode:
+        for code, day, period in [
+            ("600016", "2021-08-30", "2021-06-30"),
+            ("601939", "2022-09-01", "2022-06-30"),
+        ]:
+            assert db.execute("""
+                SELECT latest_report_period FROM daily_financial_catalog
+                WHERE code=? AND day=?
+            """, (code, day)).fetchone()[0] == period
+    assert db.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+    dividend_summary = dict(db.execute("""
+        SELECT count(*) AS scored_rows, sum(y.dividend_yield IS NULL) AS missing,
+               sum(y.dividend_yield=0) AS confirmed_zero
+        FROM verified_daily_scores s LEFT JOIN verified_daily_dividend_yields y USING(code,day)
+    """).fetchone())
+    for code, previous, effective in [
+        ("600837", "2025-03-03", "2025-03-04"),
+        ("601989", "2025-09-04", "2025-09-05"),
+    ] if SETTINGS.get("reference_hs300") else []:
+        assert db.execute("SELECT can_open_position FROM daily_samples WHERE code=? AND day=?", (code,previous)).fetchone()[0]==1
+        assert db.execute("SELECT count(*) FROM daily_samples WHERE code=? AND day=? AND can_open_position", (code,effective)).fetchone()[0]==0
+    groups = {(r["split"], r["model_status"]): r["rows"] for r in model_status}
+    missing_financial = sum(n for (_, status), n in groups.items() if status == "missing_score")
+    missing_dividend = sum(n for (_, status), n in groups.items() if status == "missing_dividend_yield")
+    blockers = ["财报披露日尚未与报告实际采用的财务来源对齐"]
+    if missing_financial:
+        blockers.append("接口财务字段及逐日评分覆盖" if interface_mode else "历史财务原文及逐日评分覆盖")
+    if missing_dividend:
+        blockers.append("已评分样本缺少可核验股息率")
+    if not all(groups.get((split, "eligible")) for split in ("development","holdout")):
+        blockers.append("开发集或留出集为空")
+    pool_file=ROOT/"csi300-reconstruction-validation.json"
+    pool_validation=json.loads(pool_file.read_text(encoding="utf8")) if pool_file.exists() else {}
+    pool_ok=(
+        pool_validation.get("official_notices_checked")==19
+        and pool_validation.get("month_end_matches",0)+pool_validation.get("older_source_snapshots_matches",0)==96
+        and db.execute("SELECT COUNT(*) FROM (SELECT day FROM daily_samples GROUP BY day HAVING SUM(can_open_position)<>300)").fetchone()[0]==0
+    )
+    if not pool_ok:
+        blockers.append("历史成分公告和逐日名单复核")
+    report = dict(release_ready=not blockers, dividend_coverage=dividend_summary, coverage=coverage, fixed_window_eligibility=label_status,
+                  model_eligibility=model_status, holdout_start=HOLDOUT_START, pool_validation=pool_validation,
+                  release_blockers=blockers)
+    if interface_mode:
+        report["financial_source"] = "东方财富财报"
+        report["financial_date_policy"] = "按接口披露日使用接口当前返回值，保留接口更新时间"
+        report["eligible_with_later_updates"] = dict(db.execute("""
+            SELECT model.split, count(*) FROM daily_model_eligibility model
+            JOIN interface_financial_days d USING(code,day)
+            JOIN interface_financial_snapshots s ON s.id=d.snapshot_id
+            WHERE model.model_status='eligible' AND EXISTS (
+                SELECT 1 FROM json_each(s.payload, '$.dates') dates
+                WHERE json_extract(dates.value, '$.update') >= d.day
+            ) GROUP BY model.split
+        """).fetchall())
+        report["financial_availability"] = json.loads((ROOT / "interface-financial-coverage.json").read_bytes())
+    out = ROOT / ("hs300-daily-interface-release-audit.json" if interface_mode else "hs300-daily-release-audit.json")
+    temp = out.with_suffix(".part")
+    temp.write_text(json.dumps(report,ensure_ascii=False,indent=2)+"\n", encoding="utf8")
+    temp.replace(out)
+    print(f"记录 {sum(x['rows'] for x in coverage)}，分数完整 {sum(x['rows']-x['missing_scores'] for x in coverage)}，固定窗口可用 {sum(x['model_eligible'] for x in coverage)}")
+    print(model_status)
+    print(dividend_summary)

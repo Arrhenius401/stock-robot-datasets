@@ -1,0 +1,110 @@
+import csv
+import json
+import sqlite3
+from collections import Counter, defaultdict
+from contextlib import closing
+from pathlib import Path
+
+from settings import ROOT
+from settings import BENCHMARK, HOLDOUT_START, HORIZONS, SETTINGS
+
+def bars(code):
+    path = ROOT / "daily" / f"{code}.json"
+    if not path.exists():
+        return {}
+    data = json.loads(path.read_text(encoding="utf8"))
+    return {row[0]: dict(zip(data["fields"], row)) for row in data["rows"]}
+
+def price(bar, key):
+    if bar and bar.get("tradestatus", "1") == "1" and bar.get(key):
+        value = float(bar[key])
+        if value > 0:
+            return value
+    return None
+
+def main():
+    benchmark = bars(BENCHMARK)
+    calendar = sorted(benchmark)
+    indices = [i for i, day in enumerate(calendar) if SETTINGS["start"] <= day <= SETTINGS["end"]]
+    assert indices and indices[-1] + max(HORIZONS) < len(calendar)
+    intervals = defaultdict(list)
+    with (ROOT / "csi300_membership_intervals.csv").open(encoding="utf-8-sig") as source:
+        for row in csv.DictReader(source):
+            if row["start_date"] <= calendar[indices[-1]] and (
+                not row["end_date"] or row["end_date"] > calendar[indices[0]]
+            ):
+                intervals[row["code"]].append((row["start_date"], row["end_date"]))
+    target = ROOT / "hs300-daily-interface-candidates.sqlite"
+    scratch = target.with_suffix(".part")
+    counters = defaultdict(Counter)
+    with closing(sqlite3.connect(scratch)) as db, db:
+        db.executescript(f"""
+        DROP TABLE IF EXISTS daily_samples;
+        CREATE TABLE daily_samples(
+          code TEXT, day TEXT, can_open_position INTEGER, split TEXT,
+          signal_close REAL, next_open_date TEXT, next_open REAL,
+          pe_ttm REAL, pb_mrq REAL,
+          {", ".join(f"end_{h} TEXT, excess_{h} REAL" for h in HORIZONS)},
+          PRIMARY KEY (code,day)
+        ) WITHOUT ROWID;
+        """)
+        for code, windows in sorted(intervals.items()):
+            market = "sh" if code.startswith("6") else "sz"
+            history = bars(f"{market}.{code}")
+            first_entry = min(start for start, _ in windows)
+            samples = []
+            for i in indices:
+                day = calendar[i]
+                if day < first_entry:
+                    continue
+                member = any(start <= day and (not end or day < end) for start,end in windows)
+                # 调出后留出持仓评估行，具体是否仍持仓由回放判断。
+                if not member and day not in history:
+                    continue
+                today = history.get(day)
+                start = calendar[i+1]
+                stock_open = price(history.get(start), "open")
+                benchmark_open = price(benchmark[start], "open")
+                labels = []
+                for horizon in HORIZONS:
+                    end = calendar[i+horizon]
+                    stock_close = price(history.get(end), "close")
+                    benchmark_close = price(benchmark[end], "close")
+                    available = all((stock_open, benchmark_open, stock_close, benchmark_close))
+                    excess = stock_close/stock_open - benchmark_close/benchmark_open if available else None
+                    labels.extend((end, excess))
+                pe = float(today["peTTM"]) if today and today.get("peTTM") else None
+                pb = float(today["pbMRQ"]) if today and today.get("pbMRQ") else None
+                close = price(today, "close")
+                samples.append((code,day,int(member),"holdout" if day>=HOLDOUT_START else "development",
+                                close,start,stock_open,pe,pb,*labels))
+                if member:
+                    summary = counters[day[:4]]
+                    summary["candidate_rows"] += 1
+                    summary["signal_close"] += close is not None
+                    summary["label_middle"] += labels[3] is not None
+                    summary["label_middle_development_eligible"] += day<HOLDOUT_START and labels[3] is not None and labels[2]<HOLDOUT_START
+            db.executemany("INSERT INTO daily_samples VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",samples)
+        composition = dict(db.execute("SELECT day,SUM(can_open_position) FROM daily_samples GROUP BY day"))
+        assert len(composition)==len(indices)
+        anomalies = {day:count for day,count in composition.items() if count!=300}
+        earliest, middle, latest = HORIZONS
+        invalid = db.execute(f"""
+            SELECT COUNT(*) FROM daily_samples
+            WHERE NOT (day < next_open_date AND next_open_date <= end_{earliest}
+                       AND end_{earliest} < end_{middle} AND end_{middle} < end_{latest})
+        """).fetchone()[0]
+        assert invalid == 0
+        assert db.execute("PRAGMA quick_check").fetchone()==("ok",)
+        total, members = db.execute("SELECT COUNT(*),SUM(can_open_position) FROM daily_samples").fetchone()
+    scratch.replace(target)
+    manifest = dict(trading_days=len(indices), unique_codes=len(intervals), rows=total, member_rows=members,
+                    member_count_anomalies=anomalies, missing_daily_files=sorted(code for code in intervals
+                        if not (ROOT/"daily"/f"{'sh' if code.startswith('6') else 'sz'}.{code}.json").exists()),
+                    counts=counters, label_basis="不复权价格收益差；下一交易日开盘至第 N 个交易日收盘",
+                    completion="仅逐日行情和标签候选；待核实成分与财报并按统一模型重算信号")
+    (ROOT/"hs300-daily-candidates-manifest.json").write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding="utf8")
+    print(json.dumps({k:v for k,v in manifest.items() if k!="member_count_anomalies"},ensure_ascii=False),len(anomalies))
+
+if __name__ == "__main__":
+    main()
