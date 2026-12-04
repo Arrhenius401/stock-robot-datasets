@@ -1,3 +1,0 @@
-{
-  "python.defaultInterpreterPath": "${workspaceFolder}/../stock_robot/.venv/Scripts/python.exe"
-}

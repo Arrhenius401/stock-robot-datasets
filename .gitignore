@@ -1,6 +1,5 @@
 /local/
 __pycache__/
 
-/.vscode/*
-!/.vscode/settings.json
+/.vscode/
 /.venv/
