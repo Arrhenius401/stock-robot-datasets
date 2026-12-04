@@ -1,0 +1,8 @@
+{
+  "include": ["dataset.py", "pipeline"],
+  "exclude": ["local", "**/__pycache__"],
+  "typeCheckingMode": "basic",
+  "venvPath": "../stock_robot",
+  "venv": ".venv",
+  "extraPaths": ["pipeline", "../stock_robot/src", "local/vendor"]
+}

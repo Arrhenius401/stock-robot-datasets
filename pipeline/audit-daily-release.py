@@ -188,7 +188,7 @@ with sqlite3.connect(DB) as db:
     )
     if not pool_ok and not SETTINGS.get("fixed_pool"):
         blockers.append("历史成分公告和逐日名单复核")
-    report = dict(release_ready=not blockers, dividend_coverage=dividend_summary, coverage=coverage, fixed_window_eligibility=label_status,
+    report: dict[str, object] = dict(release_ready=not blockers, dividend_coverage=dividend_summary, coverage=coverage, fixed_window_eligibility=label_status,
                   model_eligibility=model_status, holdout_start=HOLDOUT_START, pool_validation=pool_validation,
                   release_blockers=blockers)
     if interface_mode:

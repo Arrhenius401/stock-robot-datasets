@@ -15,7 +15,7 @@ from analysis.valuation import ValuationAnalyzer
 from analysis.valuation_rules import a_share_scoring_yield
 from data.dividend_yield import A_TTM_BASIS, a_share_dividend_yield_from_records
 from data.enrichers.valuation_enricher import ValuationEnricher
-from data.schemas import AnalysisContext,PriceData,ValuationData,FinancialData,DimensionSufficiency
+from data.schemas import AnalysisContext,PriceData,ValuationData,FinancialData,DimensionSufficiency,SufficiencyLevel
 from report.scoring import assess_report_signal
 from report.signal import SignalConfig
 
@@ -209,6 +209,8 @@ with sqlite3.connect(score_db or root/database, uri=True) as db:
     model_context = AnalysisContext(symbol=code, name=code, sw_industry=industry)
     load_stock_scoring_config(model_context, loader)
     model = stock_model_identity(model_context, settings.thresholds)
+    if model is None:
+        raise ValueError(f"无法确定评分模型 {code}")
     group_input = json.dumps([implementation_sha, model["fingerprint"], item,
                               dividend_records.get(code), negative_proofs.get(code), use_interface_values,
                               listing_dates.get(codes[code])], sort_keys=True, ensure_ascii=False)
@@ -263,8 +265,8 @@ with sqlite3.connect(score_db or root/database, uri=True) as db:
                             financial_scoring_facts={"annual_roe":item["annual_roe"]})
         if facts := negative_facts(code, day, item.get("latest_period"), val):
             ctx.financial_scoring_facts["negative_valuation"] = facts
-        ctx.sufficiency.financial=DimensionSufficiency(level="partial")
-        ctx.sufficiency.price=DimensionSufficiency(level="sufficient" if len(history)>=60 and current else "partial",sample_count=len(history))
+        ctx.sufficiency.financial=DimensionSufficiency(level=SufficiencyLevel.PARTIAL)
+        ctx.sufficiency.price=DimensionSufficiency(level=SufficiencyLevel.SUFFICIENT if len(history)>=60 and current else SufficiencyLevel.PARTIAL,sample_count=len(history))
         ValuationEnricher._enrich_measured(ctx,"a-shares")
         db.execute("INSERT OR REPLACE INTO verified_daily_dividend_yields VALUES(?,?,?)",
                    (code,day,a_share_scoring_yield(ctx)))
@@ -276,6 +278,7 @@ with sqlite3.connect(score_db or root/database, uri=True) as db:
         summary,quality,signal=assess_report_signal(ctx,results,settings)
         model=quality["quant_model"]
         assert model["fingerprint"]==expected
+        assert ctx.financial_data is not None
         assert item["available_from"]<day and all(str(r.fiscal_quarter)<day for r in ctx.financial_data)
         models[expected]=model
         db.execute("INSERT OR REPLACE INTO verified_daily_scores VALUES(?,?,?,?,?,?,?,?,?)",

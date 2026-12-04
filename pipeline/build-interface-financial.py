@@ -11,7 +11,7 @@ from analysis.config_loader import ConfigLoader
 from analysis.financial import FinancialAnalyzer
 from analysis.stock_model import load_stock_scoring_config, stock_model_identity
 from data.a_financial_sources import _model, _number
-from data.schemas import AnalysisContext, DimensionSufficiency
+from data.schemas import AnalysisContext, DimensionSufficiency, SufficiencyLevel
 from report.signal import SignalConfig
 
 from settings import ROOT as root
@@ -111,7 +111,7 @@ def build():
                 index = bisect_right(version_dates, day) - 1
                 industry_code, industry = versions[index][2:] if index >= 0 else (None, None)
                 if industry is None:
-                    industry = legacy_industry_for_template.get(industry_code)
+                    industry = legacy_industry_for_template.get(industry_code) if industry_code is not None else None
                     if code == mapping.get("code") and industry_code == mapping.get("historic_industry_code"):
                         industry = mapping["scoring_template"]
                 if not period or not annual or not industry:
@@ -154,13 +154,16 @@ def build():
                     ctx = AnalysisContext(symbol=code, name=code, sw_industry=industry,
                                           financial_data=evidence["financial_data"],
                                           financial_scoring_facts={"annual_roe": evidence["annual_roe"]})
-                    ctx.sufficiency.financial = DimensionSufficiency(level="partial")
+                    ctx.sufficiency.financial = DimensionSufficiency(level=SufficiencyLevel.PARTIAL)
                     result = analyzer.analyze(ctx, load_stock_scoring_config(ctx, loader))
                     basis = result.metrics["scoring_basis"]
                     if result.score is None or not 0 < basis["available_max"] == basis["eligible_max"]:
                         snapshots[key] = None
                     else:
-                        fingerprint = stock_model_identity(ctx, thresholds)["fingerprint"]
+                        identity = stock_model_identity(ctx, thresholds)
+                        if identity is None:
+                            raise ValueError(f"无法确定评分模型 {code} {day}")
+                        fingerprint = identity["fingerprint"]
                         serialized = json.dumps(evidence, ensure_ascii=False, allow_nan=False)
                         snapshot_id = hashlib.sha256(serialized.encode("utf8")).hexdigest()
                         db.execute("INSERT INTO interface_financial_snapshots VALUES(?,?)", (snapshot_id, serialized))
