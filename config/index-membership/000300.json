@@ -1,0 +1,19 @@
+{
+  "code": "000300",
+  "name": "沪深300",
+  "aliases": [
+    "沪深300指数",
+    "CSI300"
+  ],
+  "exchange": "XSHG",
+  "start": "2018-01-01",
+  "end": "2025-12-31",
+  "interval_file": "csi300_membership_intervals.csv",
+  "sha256": "8b5f2f744d9d71b9bb9bcf7c0cb95df680b295ccd7a0618dfb7734bfaa0cf2d0",
+  "sources": [
+    {
+      "role": "中证历史成分调样重建、月末名单交叉核对",
+      "file": "csi300-reconstruction-validation.json"
+    }
+  ]
+}
