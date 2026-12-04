@@ -1,62 +1,84 @@
-# Stock Robot 历史数据集
+# 用自选 A 股生成训练数据集
 
-本仓库维护 A 股逐日研究数据的采集、构建与复现。研报和回测的评分实现来自指定的 Stock Robot `src` 快照，构建流程调用该快照里的财务、技术、估值和信号代码。
+给程序一份股票名单和一段历史日期，它会生成一个 `training.sqlite` 文件。你可以用其中的行情、估值和 Stock Robot 评分训练模型，预测一只股票在未来 **20、40、60、120 或 250 个交易日**的价格涨跌幅。
 
-## 本地数据
+## 第一次使用
 
-- `local/cache/` 保存历史成分区间、BaoStock 日线和证券资料、东方财富财务与分红缓存、历史行业及补充记录。
-- `local/baseline/` 保存迁移前的 SQLite 数据库及覆盖率记录。数据库 SHA-256 记在 `config/reference.json`。
-- `local/model/src/` 保存实际使用的模型代码。可从 `config/reference.json` 指定的 Git 版本导出 `src`，应用 `config/stock-robot-model.patch` 后还原。文件校验值可用于确认还原结果。
-- `local/builds/` 每次构建使用独立目录。成功后生成指向数据库和清单的 JSON 文件，前次构建保留。
+**1. 准备股票名单。** 在仓库根目录新建 `symbols.txt`，用 UTF-8 保存，每行写一个六位代码，保留开头的零。例如：
 
-Git 保存流程代码、配置和校验清单。本地目录随数据一起备份。
+```text
+000001
+600926
+```
 
-## 命令
+同一个代码写两次只计算一次。名单在你指定的期间内固定使用，股票上市前的日期会跳过。目前支持沪深 A 股，北交所股票和无法识别的代码会列在构建清单中。
 
-在本仓库根目录运行。当前机器可使用已有的 Stock Robot 虚拟环境。用于本地采集的 BaoStock 0.9.4 已放入 `local/vendor/`，其他环境也可以安装对应版本。
+**2. 选择日期并运行。** 下面的 PowerShell 示例使用本机已有的 Stock Robot 环境。如果换一台机器，请准备对应的 Python 环境、Stock Robot 源码和本项目的 `local/cache/` 基础资料。行情、证券资料和历史行业等本地数据随 `local/` 目录单独备份，Git 仓库只保存代码和配置。
 
 ```powershell
+Set-Location D:/code/stock-robot-datasets
 $datasetPython = 'D:/code/stock_robot/.venv/Scripts/python.exe'
-& $datasetPython dataset.py reproduce --score-workers 6
-& $datasetPython dataset.py build
-& $datasetPython dataset.py collect
-& $datasetPython dataset.py collect-membership --date 2024-01-31
+$modelSrc = 'D:/code/stock_robot/src'
+
+& $datasetPython dataset.py build --symbols symbols.txt --start 2019-01-01 --end 2024-12-31 --holdout-start 2024-01-01 --model-src $modelSrc
 ```
 
-`reproduce` 从缓存开始生成新的数据库，完成后与 `--baseline` 比对。构建阶段禁用 Python 网络连接。默认单进程评分，`--score-workers` 可按股票分片并行。默认配置使用 2018–2025 年样本，2025 年作为留出集，收益窗口为 20、40、60 个交易日。PE、PB 不满足估值门槛的记录按原口径保留状态。
+这条命令生成 2019 至 2024 年的观察记录，把 2024 年留给模型验证。省略 `--holdout-start` 时，全部日期归入开发集。程序会复用本地数据，并尝试补采缺失资料；只想使用已有数据时，加上 `--offline`。
 
-`build` 和 `reproduce` 可用 `--reuse-scores-from <上一版 SQLite 路径>` 加速评分。程序只读打开上一版数据库，按资产日输入指纹复用现有评分，其余资产日重新计算。评分指纹升级后的首次构建需要重新评分。构建清单的 `stage_seconds` 记录各阶段耗时。
+**3. 打开结果。** 程序会在终端打印本次构建目录，默认位于 `local/builds/build-…/`。用 SQLite 数据库工具打开其中的 **`training.sqlite`**，选择 **`training_samples`** 查看可用于训练和验证的记录。旁边的 `manifest.json` 列出了本次使用的代码、日期和各股票的样本数量。
 
-`collect` 按配置中的历史成分区间补齐行情、财务和分红缓存。扩展区间或切换股票池时，先准备来源可追溯的成分区间 CSV 和对应的历史行业及上市退市资料，再通过 `--config` 指定样本范围、基准、成分文件、收益窗口和阈值。建议用另一个 `--cache` 目录保留新批次，`collect --refresh` 可重新拉取已缓存标的以覆盖新增日期。BaoStock 缓存包含停牌交易状态，财务使用东方财富接口披露日期。
+## 一条训练记录怎么看？
 
-`collect-membership` 下载指定日期的 BaoStock 沪深 300 成分快照。补充日度成分区间时，以指数公司调样生效日确定边界，并用这些快照交叉核对。
+每条记录对应**一只股票、一个观察日和一个预测期限**。例如，同一只股票在同一天可以同时有 20 日和 120 日记录。两条记录使用当天相同的特征，各自对应一个未来收益。
 
-`compare --output <SQLite 路径>` 可独立复查。它按主键顺序逐条比较行情候选、财务目录和得分、模型入样状态、标签、缺失原因和财务快照。
+| 字段 | 表示什么 |
+|---|---|
+| `code`、`day` | 股票代码、观察日期。预测时点为当天收盘。 |
+| `signal_close`、`pe_ttm`、`pb_mrq`、`dividend_yield` | 当日收盘价、市盈率、市净率和股息率。 |
+| `financial`、`technical`、`valuation` | Stock Robot 给出的财务、技术和估值评分。 |
+| `final`、`signal` | 综合评分和当天的信号。 |
+| `horizon`、`end_day` | 预测期限（交易日数）和计算收益的最后一天。 |
+| `stock_return` | 模型要预测的个股价格收益率。数值 `0.10` 表示上涨 10%。 |
+| `split` | `development` 用于开发训练，`holdout` 是按日期留出的验证数据。 |
 
-## 首版复现结果
+**收益从观察日之后的第一个交易日开盘算起。** 假设下一交易日开盘价为 10 元，第 20 个交易日收盘价为 11 元，20 日标签就是 `11 ÷ 10 − 1 = 10%`。计算只用个股的不复权价格，现金分红和送转股份未计入。沪深 300 日线用来确定交易日期。
 
-从原始缓存离线重建通过。864,847 条候选记录中有 527,208 条入样，其中开发集 461,195 条，留出集 66,013 条。候选记录、财务快照、评分、信号、收益标签和缺失原因在 8 个数据表及视图中逐条相同。
+在数据库工具中运行下面的查询，即可取出训练 120 日模型的一批样本。前三项评分是输入，最后一列是预测目标。
 
-本机验收清单位于 `local/builds/build-myi8ujz0/manifest.json`。迁移验证保留基准中的 PE、PB 和其他缺失状态。
+```sql
+SELECT code, day, financial, technical, valuation, stock_return
+FROM training_samples
+WHERE horizon = 120 AND split = 'development'
+ORDER BY code, day;
+```
 
-## v2 估值规则重建
+## 为什么有些股票或日期没有训练样本？
 
-`config/hs300-v2.json` 使用 A 股三维评分 v2，接收东财原始公告证明及历史行业评分模板映射。当前工作树与配置一起传给构建程序。
+先看 `manifest.json` 中的 `settings.rejected`，确认股票代码是否被接受。代码已接受时，打开数据库里的 `training_candidates`，按股票、日期和预测期限查 `status`。常见情况包括：
+
+- **没有买入或期末价格。** 例如股票停牌，或现有行情只够计算 20 日收益。五个期限独立判断，能算出的短期收益仍可使用。
+- **标签用到了验证期的行情。** 例如验证期从 2024 年开始，某个 2023 年样本的 250 日收益要到 2024 年才知道。该样本会从 250 日模型的训练集中排除。
+- **当时可用的财报版本无法核实，或评分资料不全。** 程序保留候选记录和原因。逐股缺少历史行业资料的情况也会记录在构建清单里。
+
+`--end` 控制最后一个**观察日**。为了算出它的未来收益，程序可能读取这一天之后的行情。这些价格只用于计算标签。
+
+## 怎样重建同一份数据？
+
+保留整个构建目录和当时使用的 Stock Robot 评分源码。目录中的 `snapshot/` 保存了这次实际使用的输入数据和配置。把下面的 `$build` 改为你的构建目录，使用前面定义的 Python 和源码路径运行：
 
 ```powershell
-& $datasetPython dataset.py build --config config/hs300-v2.json --model-src '<Stock Robot 工作树>/src' --score-workers 6
+$build = 'local/builds/你的构建目录'
+& $datasetPython dataset.py reproduce --config "$build/snapshot/fixed-config.json" --cache "$build/snapshot" --baseline "$build/training.sqlite" --model-src $modelSrc
 ```
 
-带日期的历史原始公告证据位于本机 `local/cache/confirmed-original.json`，行业映射记录在 `local/cache/template-evidence.json`。SQLite 的 `daily_point_in_time_eligibility` 提供严格历史时点资格，财务快照有未来更新或版本日期缺失的资产日标为 `financial_version_unavailable`。原候选视图 `daily_model_eligibility` 依据东财披露日与当前结构化数据生成，适用于核对候选数量及新旧规则差异。
+程序会离线生成一份新库，并逐行比较结果。新构建目录的 `manifest.json` 中，`comparison` 下各项的 `differences` 均为 0，表示比较的记录全部一致。
 
-## v4 正式逐日数据集
+## 使用历史沪深 300 成分股
 
-使用 `config/hs300-v4.json` 和 Stock Robot 提交 `cd55a2672323aa329293a53fab56eca9294c2d07` 的 `src`。该提交的 438 个模型源文件与构建的 `sources.json` 一致。
+如果研究的是指数在各个交易日的实际成分股，可以使用仓库自带的 v4 配置。它覆盖 2018 至 2025 年，提供 20、40、60 日三个收益窗口。
 
 ```powershell
-& $datasetPython dataset.py build --config config/hs300-v4.json --model-src 'D:/code/stock_robot/src' --score-workers 6
+& $datasetPython dataset.py build --config config/hs300-v4.json --model-src $modelSrc
 ```
 
-本机发布产物位于 `local/builds/optimization-acceptance/warm/build-tlfkisq_/`，包含 `hs300-daily-interface-candidates.sqlite`、`manifest.json` 和发布审计。研究入口为 `daily_model_eligibility`，筛选 `model_status = 'eligible'` 并按 `split` 区分开发集（484,801 条）和 2025 年留出集（72,123 条）。财务使用东方财富接口披露日与接口当前值，保留更新时间。用 `daily_point_in_time_eligibility` 做严格历史版本敏感性分析，用 `daily_data_exclusions` 查看逐日排除原因。
-
-全量重建与优化前 v4 的八张表及视图逐条一致。增量复跑复用了 582,600 条评分，评分及合并耗时 24.576 秒，全量耗时 453.036 秒。两次构建的数据库散列一致，发布审计与优化前一致。缓存与 SQLite 产物保存在本机忽略目录 `local/`。
+修正版指数数据集在 `daily_model_eligibility` 中提供 `return_20`、`return_40`、`return_60`。如果手里的旧库列名以 `excess_` 开头，这些数值表示相对沪深 300 的超额收益。需要个股自身涨跌幅时，请用上面的命令重建。

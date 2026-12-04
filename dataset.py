@@ -18,6 +18,8 @@ from datetime import date
 from itertools import zip_longest
 from pathlib import Path
 
+from pipeline.fixed_pool import fixed_settings, prepare_pool, supplement_industry
+
 ROOT = Path(__file__).resolve().parent
 LOCAL = ROOT / "local"
 DB_NAME = "hs300-daily-interface-candidates.sqlite"
@@ -44,7 +46,12 @@ def read_db(path):
 def compare(baseline, output):
     result = {}
     with closing(read_db(baseline)) as expected, closing(read_db(output)) as actual:
-        for table, order in TABLES.items():
+        tables = dict(TABLES)
+        if any(db.execute("SELECT 1 FROM sqlite_schema WHERE name='training_candidates'").fetchone()
+               for db in (expected, actual)):
+            tables["training_candidates"] = "code,day,horizon"
+            tables["training_samples"] = "code,day,horizon"
+        for table, order in tables.items():
             query = f"SELECT * FROM {table} ORDER BY {order}"
             left, right = expected.execute(query), actual.execute(query)
             if left.description != right.description:
@@ -180,7 +187,12 @@ def stage_input(cache, work, settings):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["build", "reproduce", "compare", "collect", "collect-membership"])
-    parser.add_argument("--config", type=Path, default=ROOT / "config/hs300.json")
+    parser.add_argument("--config", type=Path)
+    parser.add_argument("--symbols", type=Path, help="每行一个六位 A 股代码")
+    parser.add_argument("--start")
+    parser.add_argument("--end")
+    parser.add_argument("--holdout-start")
+    parser.add_argument("--offline", action="store_true", help="仅使用现有缓存构建固定股票池")
     parser.add_argument("--cache", type=Path, default=LOCAL / "cache")
     parser.add_argument("--model-src", type=Path, default=LOCAL / "model/src")
     parser.add_argument("--baseline", type=Path, default=LOCAL / "baseline" / DB_NAME)
@@ -190,14 +202,22 @@ def main():
     parser.add_argument("--refresh", action="store_true", help="重新拉取现有行情、财务和分红缓存")
     parser.add_argument("--output", type=Path, default=LOCAL / "builds")
     args = parser.parse_args()
-    config = args.config.resolve()
+    if args.symbols and (not args.start or not args.end or args.action not in ("build", "reproduce")):
+        parser.error("--symbols 需要 build 或 reproduce 和固定 --start、--end")
+    if not args.symbols and any((args.start, args.end, args.holdout_start, args.offline)):
+        parser.error("自选区间选项需要 --symbols")
+    if args.symbols and args.config:
+        parser.error("自选股票池使用 v4 财务规则；离线复现可直接指定快照配置")
+    config = (args.config or ROOT / "config" / ("hs300-v4.json" if args.symbols else "hs300.json")).resolve()
     settings = json.loads(config.read_bytes())
+    if args.symbols:
+        fixed_settings(settings, args.start, args.end, args.holdout_start)
     for key in ("start", "end", "holdout_start", "quote_start", "quote_end", "financial_start"):
         if date.fromisoformat(settings[key]).isoformat() != settings[key]:
             raise ValueError(f"日期需使用 YYYY-MM-DD 格式 {key}")
     horizons = settings["horizons"]
-    if len(horizons) != 3 or sorted(set(horizons)) != horizons or min(horizons) < 1:
-        raise ValueError("收益窗口须为三个递增正整数")
+    if len(horizons) not in (3, 5) or sorted(set(horizons)) != horizons or min(horizons) < 1:
+        raise ValueError("收益窗口须为三个或五个递增正整数")
     cache = args.cache.resolve()
     model = args.model_src.resolve()
     if args.action == "compare":
@@ -254,7 +274,28 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="build-", dir=output))
     print(work, flush=True)
-    stage_input(cache, work, settings)
+    if args.symbols:
+        snapshot = work / "snapshot"
+        snapshot.mkdir()
+        codes = prepare_pool(cache, snapshot, args.symbols, settings)
+        if settings["rejected"]:
+            print("名单中未覆盖的代码", settings["rejected"], flush=True)
+        config = snapshot / "fixed-config.json"
+        write_json(config, settings)
+        env["DATASET_CONFIG"] = str(config)
+        if not args.offline and args.action != "reproduce":
+            supplement_industry(snapshot, settings["symbols"])
+            collection = dict(env, DATASET_WORK=str(snapshot), DATASET_CODES=",".join(codes),
+                              DATASET_REFRESH="1" if args.refresh else "0")
+            for script, parameters in (("fetch-daily.py", ("0", "1")), ("fetch-interface-financial.py", ()),
+                                       ("fetch-issuer-dividend-history.py", ())):
+                try:
+                    run(script, collection, *parameters)
+                except subprocess.CalledProcessError as error:
+                    print(f"采集未完整：{script}，退出码 {error.returncode}", flush=True)
+        stage_input(snapshot, work, settings)
+    else:
+        stage_input(cache, work, settings)
     source_hashes = folder_manifest(model)
     input_hashes = folder_manifest(work)
     write_json(work / "sources.json", {"inputs": input_hashes, "model_files": source_hashes})
@@ -269,6 +310,8 @@ def main():
             score(work, env, args.score_workers)
             elapsed["score"] = round(perf_counter() - started, 3)
     database = work / DB_NAME
+    if settings.get("fixed_pool"):
+        database = database.rename(work / "training.sqlite")
     with closing(read_db(database)) as db:
         if db.execute("PRAGMA quick_check").fetchone() != ("ok",):
             raise ValueError("SQLite 完整性检查失败")
@@ -283,6 +326,16 @@ def main():
                 "dependencies": {name: metadata.version(name) for name in
                                  ("akshare", "numpy", "pandas", "pydantic", "PyYAML")},
                 "source_manifest_sha256": fingerprint(work / "sources.json")}
+    if settings.get("fixed_pool"):
+        with closing(read_db(database)) as db:
+            manifest["coverage"] = [dict(code=code, horizon=h, reason=status, rows=n)
+                for code,h,status,n in db.execute("SELECT code,horizon,status,count(*) FROM training_candidates GROUP BY 1,2,3")]
+            manifest["strict_training_rows"] = dict(db.execute("SELECT horizon,count(*) FROM training_samples GROUP BY horizon"))
+            seen = {r["code"] for r in manifest["coverage"]}
+            manifest["without_observations"] = sorted(set(settings["symbols"]) - seen)
+        manifest["label_basis"] = "个股不复权价格收益率，下一交易日开盘至第 N 个交易日收盘"
+        industry = json.loads((work / "sw-industry-coverage.json").read_bytes())["history"]
+        manifest["missing_industry_history"] = [code for code in settings["symbols"] if not industry.get(code)]
     manifest["stage_seconds"] = elapsed
     if args.action == "reproduce":
         manifest["baseline_sha256"] = fingerprint(args.baseline)

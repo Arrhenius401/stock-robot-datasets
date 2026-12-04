@@ -17,10 +17,18 @@ start, step = map(int,sys.argv[1:])
 codes = list(CODES)
 out = root/"daily"
 out.mkdir(exist_ok=True)
-targets = [
-    code for code in ([BENCHMARK] if start == 0 else []) + codes[start::step]
-    if REFRESH or not (out / f"{code}.json").exists()
-]
+def needs_quotes(code):
+    path = out / f"{code}.json"
+    if REFRESH or not path.exists():
+        return True
+    if not SETTINGS.get("fixed_pool"):
+        return False
+    rows = json.loads(path.read_bytes())["rows"]
+    return not rows or rows[0][0] > SETTINGS["quote_start"] or rows[-1][0] < SETTINGS["quote_end"]
+
+
+targets = [code for code in ([BENCHMARK] if start == 0 else []) + codes[start::step]
+           if needs_quotes(code)]
 if not targets:
     sys.exit(0)
 if bs.login().error_code != "0":
@@ -29,8 +37,6 @@ failures = set()
 try:
     for code in targets:
         path = out / f"{code}.json"
-        if path.exists() and not REFRESH:
-            continue
         try:
             query_fields = "date,open,high,low,close,volume" if code == BENCHMARK else fields
             result = bs.query_history_k_data_plus(code,query_fields,start_date=SETTINGS["quote_start"],end_date=SETTINGS["quote_end"],frequency="d",adjustflag="3")

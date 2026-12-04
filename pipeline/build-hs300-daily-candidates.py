@@ -23,10 +23,13 @@ def price(bar, key):
     return None
 
 def main():
-    benchmark = bars(BENCHMARK)
-    calendar = sorted(benchmark)
+    calendar = sorted(bars(BENCHMARK))
     indices = [i for i, day in enumerate(calendar) if SETTINGS["start"] <= day <= SETTINGS["end"]]
-    assert indices and indices[-1] + max(HORIZONS) < len(calendar)
+    if not indices:
+        raise ValueError("观察区间没有已知交易日")
+    fixed = SETTINGS.get("fixed_pool", False)
+    if not fixed and indices[-1] + max(HORIZONS) >= len(calendar):
+        raise ValueError("历史指数配置缺少完整的标签日历")
     intervals = defaultdict(list)
     with (ROOT / "csi300_membership_intervals.csv").open(encoding="utf-8-sig") as source:
         for row in csv.DictReader(source):
@@ -44,7 +47,7 @@ def main():
           code TEXT, day TEXT, can_open_position INTEGER, split TEXT,
           signal_close REAL, next_open_date TEXT, next_open REAL,
           pe_ttm REAL, pb_mrq REAL,
-          {", ".join(f"end_{h} TEXT, excess_{h} REAL" for h in HORIZONS)},
+          {", ".join(f"end_{h} TEXT, return_{h} REAL" for h in HORIZONS)},
           PRIMARY KEY (code,day)
         ) WITHOUT ROWID;
         """)
@@ -59,20 +62,17 @@ def main():
                     continue
                 member = any(start <= day and (not end or day < end) for start,end in windows)
                 # 调出后留出持仓评估行，具体是否仍持仓由回放判断。
-                if not member and day not in history:
+                if not member and (fixed or day not in history):
                     continue
                 today = history.get(day)
-                start = calendar[i+1]
+                start = calendar[i+1] if i+1 < len(calendar) else None
                 stock_open = price(history.get(start), "open")
-                benchmark_open = price(benchmark[start], "open")
                 labels = []
                 for horizon in HORIZONS:
-                    end = calendar[i+horizon]
+                    end = calendar[i+horizon] if i+horizon < len(calendar) else None
                     stock_close = price(history.get(end), "close")
-                    benchmark_close = price(benchmark[end], "close")
-                    available = all((stock_open, benchmark_open, stock_close, benchmark_close))
-                    excess = stock_close/stock_open - benchmark_close/benchmark_open if available else None
-                    labels.extend((end, excess))
+                    stock_return = stock_close / stock_open - 1 if stock_open is not None and stock_close is not None else None
+                    labels.extend((end, stock_return))
                 pe = float(today["peTTM"]) if today and today.get("peTTM") else None
                 pb = float(today["pbMRQ"]) if today and today.get("pbMRQ") else None
                 close = price(today, "close")
@@ -84,24 +84,23 @@ def main():
                     summary["signal_close"] += close is not None
                     summary["label_middle"] += labels[3] is not None
                     summary["label_middle_development_eligible"] += day<HOLDOUT_START and labels[3] is not None and labels[2]<HOLDOUT_START
-            db.executemany("INSERT INTO daily_samples VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",samples)
+            marks = ", ".join("?" for _ in range(9 + 2 * len(HORIZONS)))
+            db.executemany(f"INSERT INTO daily_samples VALUES({marks})", samples)
         composition = dict(db.execute("SELECT day,SUM(can_open_position) FROM daily_samples GROUP BY day"))
-        assert len(composition)==len(indices)
-        anomalies = {day:count for day,count in composition.items() if count!=300}
-        earliest, middle, latest = HORIZONS
-        invalid = db.execute(f"""
-            SELECT COUNT(*) FROM daily_samples
-            WHERE NOT (day < next_open_date AND next_open_date <= end_{earliest}
-                       AND end_{earliest} < end_{middle} AND end_{middle} < end_{latest})
-        """).fetchone()[0]
-        assert invalid == 0
+        if not fixed:
+            assert len(composition)==len(indices)
+        anomalies = {day:count for day,count in composition.items() if not fixed and count!=300}
+        for horizon in HORIZONS:
+            invalid = db.execute(f"""SELECT count(*) FROM daily_samples WHERE
+                end_{horizon} IS NOT NULL AND NOT (day < next_open_date AND next_open_date <= end_{horizon})""").fetchone()[0]
+            assert invalid == 0
         assert db.execute("PRAGMA quick_check").fetchone()==("ok",)
         total, members = db.execute("SELECT COUNT(*),SUM(can_open_position) FROM daily_samples").fetchone()
     scratch.replace(target)
     manifest = dict(trading_days=len(indices), unique_codes=len(intervals), rows=total, member_rows=members,
                     member_count_anomalies=anomalies, missing_daily_files=sorted(code for code in intervals
                         if not (ROOT/"daily"/f"{'sh' if code.startswith('6') else 'sz'}.{code}.json").exists()),
-                    counts=counters, label_basis="不复权价格收益差；下一交易日开盘至第 N 个交易日收盘",
+                    counts=counters, label_basis="个股不复权价格收益率（下一交易日开盘至第 N 个交易日收盘）",
                     completion="仅逐日行情和标签候选；待核实成分与财报并按统一模型重算信号")
     (ROOT/"hs300-daily-candidates-manifest.json").write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding="utf8")
     print(json.dumps({k:v for k,v in manifest.items() if k!="member_count_anomalies"},ensure_ascii=False),len(anomalies))

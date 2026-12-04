@@ -23,7 +23,10 @@ from settings import ROOT as root
 def read(path):
  return json.loads(path.read_text(encoding="utf8"))
 def bars(code):
- j=read(root/"daily"/(code+".json"))
+ path = root/"daily"/(code+".json")
+ if not path.is_file():
+    return {}
+ j=read(path)
  return {r[0]:dict(zip(j["fields"],r)) for r in j["rows"]}
 @lru_cache(maxsize=8)
 def scored_price_history(code, market_code):

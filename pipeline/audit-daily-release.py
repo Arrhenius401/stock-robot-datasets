@@ -5,7 +5,7 @@ from pathlib import Path
 from settings import ROOT
 from settings import HOLDOUT_START, HORIZONS, SETTINGS
 
-missing_labels = " OR ".join(f"s.excess_{h} IS NULL" for h in HORIZONS)
+missing_labels = " OR ".join(f"s.return_{h} IS NULL" for h in HORIZONS)
 latest_endpoint = f"end_{HORIZONS[-1]}"
 interface_mode = True
 use_interface_values = SETTINGS.get("financial_version_policy") == "interface_disclosed"
@@ -79,6 +79,27 @@ with sqlite3.connect(DB) as db:
             LEFT JOIN financial_snapshot_timing t ON t.snapshot_id=f.snapshot_id
             WHERE m.can_open_position;
         """)
+    if SETTINGS.get("fixed_pool"):
+        queries = []
+        for h in HORIZONS:
+            queries.append(f"""
+                SELECT m.code, m.day, m.split, {h} AS horizon, m.end_{h} AS end_day,
+                       m.return_{h} AS stock_return, m.signal_close, m.pe_ttm, m.pb_mrq,
+                       m.dividend_yield, m.financial, m.technical, m.valuation, m.final, m.signal,
+                       CASE WHEN m.signal_close IS NULL THEN 'signal_close_unavailable'
+                            WHEN m.next_open IS NULL THEN 'next_open_unavailable'
+                            WHEN m.return_{h} IS NULL THEN 'window_close_unavailable'
+                            WHEN m.split='development' AND m.end_{h} >= '{HOLDOUT_START}' THEN 'overlaps_holdout'
+                            WHEN t.latest_update IS NULL OR t.has_unknown_update OR t.latest_update >= m.day
+                                THEN 'financial_version_unavailable'
+                            WHEN m.missing_scores OR m.final IS NULL OR m.signal IS NULL THEN 'missing_score'
+                            WHEN m.dividend_yield IS NULL THEN 'missing_dividend_yield'
+                            ELSE 'eligible' END AS status
+                FROM daily_model_eligibility m LEFT JOIN interface_financial_days f USING(code,day)
+                LEFT JOIN financial_snapshot_timing t ON f.snapshot_id=t.snapshot_id WHERE m.can_open_position
+            """)
+        db.execute("CREATE VIEW training_candidates AS " + " UNION ALL ".join(queries))
+        db.execute("CREATE VIEW training_samples AS SELECT * FROM training_candidates WHERE status='eligible'")
     coverage = [dict(row) for row in db.execute(f"""
         SELECT substr(day,1,4) AS year, count(*) AS rows,
                sum(missing_scores OR final IS NULL OR signal IS NULL) AS missing_scores,
@@ -156,7 +177,7 @@ with sqlite3.connect(DB) as db:
         blockers.append("接口财务字段及逐日评分覆盖" if interface_mode else "历史财务原文及逐日评分覆盖")
     if missing_dividend and not use_interface_values:
         blockers.append("已评分样本缺少可核验股息率")
-    if not all(groups.get((split, "eligible")) for split in ("development","holdout")):
+    if not SETTINGS.get("fixed_pool") and not all(groups.get((split, "eligible")) for split in ("development","holdout")):
         blockers.append("开发集或留出集为空")
     pool_file=ROOT/"csi300-reconstruction-validation.json"
     pool_validation=json.loads(pool_file.read_text(encoding="utf8")) if pool_file.exists() else {}
@@ -165,7 +186,7 @@ with sqlite3.connect(DB) as db:
         and pool_validation.get("month_end_matches",0)+pool_validation.get("older_source_snapshots_matches",0)==96
         and db.execute("SELECT COUNT(*) FROM (SELECT day FROM daily_samples GROUP BY day HAVING SUM(can_open_position)<>300)").fetchone()[0]==0
     )
-    if not pool_ok:
+    if not pool_ok and not SETTINGS.get("fixed_pool"):
         blockers.append("历史成分公告和逐日名单复核")
     report = dict(release_ready=not blockers, dividend_coverage=dividend_summary, coverage=coverage, fixed_window_eligibility=label_status,
                   model_eligibility=model_status, holdout_start=HOLDOUT_START, pool_validation=pool_validation,

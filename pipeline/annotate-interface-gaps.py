@@ -9,18 +9,23 @@ from datetime import date, timedelta
 from functools import lru_cache
 from pathlib import Path
 
-from settings import BENCHMARK, HORIZONS, ROOT, SETTINGS
+from settings import HORIZONS, ROOT, SETTINGS
 DATABASE = ROOT / "hs300-daily-interface-candidates.sqlite"
 ANNUAL_REPORT = "https://money.finance.sina.com.cn/corp/view/vCB_AllBulletinDetail.php?id=4398407&stockid=600074"
 
 
 @lru_cache(maxsize=32)
 def bars(market_code):
-    data = json.loads((ROOT / "daily" / f"{market_code}.json").read_bytes())
+    path = ROOT / "daily" / f"{market_code}.json"
+    if not path.exists():
+        return {}
+    data = json.loads(path.read_bytes())
     return {row[0]: dict(zip(data["fields"], row)) for row in data["rows"]}
 
 
 def price_issue(market_code, day, field, listing):
+    if day is None:
+        return ("calendar_unavailable", "交易日历快照未覆盖窗口终点")
     bar = bars(market_code).get(day)
     if bar and bar.get("tradestatus") == "0":
         return ("suspended", "BaoStock 日线 tradestatus=0")
@@ -45,22 +50,21 @@ def collect_price_issues(db):
         code, day = row["code"], row["day"]
         market_code = f"{'sh' if code.startswith('6') else 'sz'}.{code}"
         endpoints = []
-        if row["model_status"] == "signal_close_unavailable":
+        if row["signal_close"] is None:
             endpoints.append(("signal_close", day, "close"))
-        else:
+        if row["missing_labels"]:
             if row["next_open"] is None:
                 endpoints.append(("next_open", row["next_open_date"], "open"))
             endpoints.extend(
                 (f"exit_close_{horizon}", row[f"end_{horizon}"], "close")
                 for horizon in HORIZONS
-                if row[f"excess_{horizon}"] is None
+                if row[f"return_{horizon}"] is None
             )
         for field, requested_day, price_field in endpoints:
-            for instrument in (market_code, BENCHMARK) if field != "signal_close" else (market_code,):
-                issue = price_issue(instrument, requested_day, price_field, listing)
-                if issue is not None:
-                    status, evidence = issue
-                    yield code, day, field, instrument, status, requested_day, evidence
+            issue = price_issue(market_code, requested_day, price_field, listing)
+            if issue is not None:
+                status, evidence = issue
+                yield code, day, field, market_code, status, requested_day, evidence
 
 
 def collect_financial_issues(db):
