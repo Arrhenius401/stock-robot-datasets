@@ -9,7 +9,8 @@ from datetime import date
 
 from dividend_facts import dividend_events, trailing_yield
 from financial_periods import disclosed_periods
-from settings import HOLDOUT_START, HORIZONS, ROOT
+from membership import audit_frozen_membership
+from settings import HOLDOUT_START, HORIZONS, ROOT, SETTINGS
 
 
 def load_json(path, default):
@@ -65,6 +66,8 @@ def build_facts(db):
 
 
 def audit_base(db):
+    if SETTINGS.get("index_membership"):
+        audit_frozen_membership(db, ROOT, SETTINGS)
     db.execute("CREATE TEMP TABLE membership(code TEXT, start TEXT, stop TEXT)")
     with (ROOT / "csi300_membership_intervals.csv").open(encoding="utf-8-sig") as source:
         db.executemany("INSERT INTO membership VALUES(?,?,?)",

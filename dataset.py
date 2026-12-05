@@ -23,6 +23,7 @@ from itertools import zip_longest
 from pathlib import Path
 
 from pipeline.fixed_pool import fixed_settings, prepare_pool, supplement_industry
+from pipeline.membership import read_membership
 
 ROOT = Path(__file__).resolve().parent
 LOCAL = ROOT / "local"
@@ -188,11 +189,15 @@ def score(work, env, cpu_limit, score_limit):
     return stats
 
 
-def required_codes(directory, settings):
-    with (directory / settings["membership"]).open(encoding="utf-8-sig") as source:
-        codes = {row["code"] for row in csv.DictReader(source)
-                 if row["start_date"] <= settings["end"]
-                 and (not row["end_date"] or row["end_date"] > settings["start"])}
+def required_codes(directory, settings, pool_input=None):
+    if pool_input:
+        codes = {code for code, start, end in read_membership(pool_input[0])
+                 if start <= settings["end"] and (not end or end > settings["start"])}
+    else:
+        with (directory / settings["membership"]).open(encoding="utf-8-sig") as source:
+            codes = {row["code"] for row in csv.DictReader(source)
+                     if row["start_date"] <= settings["end"]
+                     and (not row["end_date"] or row["end_date"] > settings["start"])}
     return [f"{'sh' if code.startswith('6') else 'sz'}.{code}" for code in sorted(codes)]
 
 
@@ -202,7 +207,7 @@ def stage_financial_evidence(folder):
         shutil.copy2(ROOT / "config" / evidence.name, evidence)
 
 
-def stage_input(cache, work, settings):
+def stage_input(cache, work, settings, pool_input=None):
     if work.is_relative_to(cache):
         raise ValueError("构建输出目录不能位于输入缓存中")
     internal = cache.parent == work
@@ -235,7 +240,11 @@ def stage_input(cache, work, settings):
     membership = settings["membership"]
     if Path(membership).name != membership:
         raise ValueError("成分文件名须位于缓存根目录")
-    if membership != "csi300_membership_intervals.csv":
+    if pool_input:
+        raw, manifest = pool_input
+        (work / "csi300_membership_intervals.csv").write_bytes(raw)
+        (work / "index-membership-manifest.json").write_bytes(manifest)
+    elif membership != "csi300_membership_intervals.csv":
         shutil.copy2(work / membership, work / "csi300_membership_intervals.csv")
     return stats
 
@@ -270,6 +279,7 @@ def main():
     parser.add_argument("--base", type=Path, help="score 使用的基础构建目录")
     parser.add_argument("--score-config", type=Path, help="score 使用的规则设置 JSON，可覆盖 thresholds")
     parser.add_argument("--config", type=Path)
+    parser.add_argument("--index-pool", type=Path, help="index_pool.py 导出的历史成分目录，须与 --config 日期一致")
     parser.add_argument("--symbols", type=Path, help="每行一个六位 A 股代码")
     parser.add_argument("--start")
     parser.add_argument("--end")
@@ -307,6 +317,26 @@ def main():
         parser.error("自选股票池使用 v4 财务规则；离线复现可直接指定快照配置")
     config = (args.config or ROOT / "config" / ("hs300-five-windows.json" if args.action == "base" else "hs300-v4.json" if args.symbols else "hs300.json")).resolve()
     settings = json.loads(config.read_bytes())
+    pool_input = None
+    if args.index_pool:
+        if not args.config or args.symbols or args.action not in ("collect", "base", "build", "reproduce"):
+            parser.error("--index-pool 需要 --config，支持 collect、base、build 和 reproduce")
+        if settings.get("fixed_pool"):
+            parser.error("--index-pool 需要按历史成员构建的配置，不能启用 fixed_pool")
+        manifest = (args.index_pool / "manifest.json").read_bytes()
+        info = json.loads(manifest)
+        raw = (args.index_pool / "membership.csv").read_bytes()
+        if hashlib.sha256(raw).hexdigest() != info.get("membership_sha256"):
+            parser.error("成分表摘要与来源清单不一致，请重新导出")
+        if (settings["start"], settings["end"]) != (info["start"], info["end"]):
+            parser.error("构建配置与导出的指数观察区间不一致")
+        if not info.get("expected_size") or not info.get("checks") or not info.get("trading_days"):
+            parser.error("指数目录缺少每日成分数、独立名单或交易日，请用 --evidence 重新导出")
+        read_membership(raw)
+        pool_input = raw, manifest
+        settings["membership"] = "csi300_membership_intervals.csv"
+        settings["index_membership"] = info["index"]
+        settings["reference_hs300"] = settings.get("reference_hs300", False) and info["index"] == "000300.XSHG"
     if args.symbols:
         fixed_settings(settings, args.start, args.end, args.holdout_start)
     if args.action == "base":
@@ -341,7 +371,7 @@ def main():
         run("fetch-hs300-snapshots.py", env, *args.date)
         return 0
     if args.action == "collect":
-        codes = required_codes(cache, settings)
+        codes = required_codes(cache, settings, pool_input)
         if not codes:
             raise ValueError("指定区间无历史成分")
         env["DATASET_CODES"] = ",".join(codes)
@@ -426,7 +456,11 @@ def main():
                     print(f"采集未完整：{script}，退出码 {error.returncode}", flush=True)
         staged = stage_input(snapshot, work, settings)
     else:
-        staged = stage_input(cache, work, settings)
+        staged = stage_input(cache, work, settings, pool_input)
+        if pool_input:
+            frozen_config = work / "index-build-config.json"
+            write_json(frozen_config, settings)
+            env["DATASET_CONFIG"] = str(frozen_config)
     elapsed["stage_input"] = round(perf_counter() - started, 3)
     if args.action == "base":
         write_json(work / "base-config.json", settings)
@@ -468,6 +502,10 @@ def main():
         started = perf_counter()
         run(stage, env, offline=True)
         elapsed[stage] = round(perf_counter() - started, 3)
+        if stage == "audit-daily-release.py" and settings.get("index_membership"):
+            audit = json.loads((work / "hs300-daily-interface-release-audit.json").read_bytes())
+            if error := audit["pool_validation"].get("error"):
+                raise ValueError(f"历史成分审计失败：{error}")
         if stage == "build-interface-financial.py":
             started = perf_counter()
             concurrency = score(work, env, args.cpu_workers, args.score_workers)

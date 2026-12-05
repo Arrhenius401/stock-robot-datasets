@@ -112,6 +112,29 @@ ORDER BY code, day;
 
 指数可直接输入代码。主仓与本仓并排存放时，也可以使用主仓目录中的名称或别名，或用 `--catalog` 指定自己的指数目录。开发版还附有红利低波在 2025-11-28 至 2026-12-03 的调样记录，可用 `--index 红利低波` 选择。
 
+### 用历史成分构建数据集
+
+使用 `index_pool.py` 导出目标日期。随命令提供 `--evidence 证据.json`，用于核对成分覆盖区间、每日数量和独立名单。证据文件包含以下字段。
+
+| 字段 | 填写内容 |
+|---|---|
+| `coverage` | 两个日期，依次为来源已覆盖的起日和止日，均包含当天。 |
+| `expected_size` | 每个交易日的预期成分数。 |
+| `checks` | 独立名单数组，每项含 `day`、`members`（六位代码数组）和 `source`（原件或可追溯的来源）。请求区间内至少要有一份。 |
+| `exceptions` | 可省略。按日期记录 `size` 和 `source`，用于公告确认的临时成分数变化。 |
+| `sources` | 可省略。补充成分区间来源及其摘要。 |
+
+默认沿用指数档案和公开来源。也可加 `--membership-file 成分.csv` 导入现有文件。CSV 包含 `code,start_date,end_date` 三列，调出日不属于该股票的成分区间，仍在池内的记录留空结束日。只有在需要逐股补录时才传入 `--sina-universe 股票.txt`，清单每行一个沪深 A 股代码。新浪使用最多 4 个请求线程，已缓存的证券可用 `--offline` 重放。导出时默认读取缓存中的沪深 300 日线作为交易日历，也可加 `--calendar 基准日线.json` 指定日历。导出日历须覆盖请求区间的两端，建库会将基准行情的交易日与导出清单逐日比对。
+
+把导出的**目录**传给数据集命令，并提供起止日期一致的构建配置。可以从 `config/hs300-five-windows.json` 复制配置，按研究区间调整观察日、行情起止和留出日。目录内的成分 CSV 与来源清单会一起写入构建快照。
+
+```powershell
+& $datasetPython dataset.py collect --config 指数构建.json --index-pool 导出的指数目录
+& $datasetPython dataset.py base --config 指数构建.json --index-pool 导出的指数目录
+```
+
+`base` 的发布指针给出 SQLite 路径。需要规则分数时，再对该基础库执行 `dataset.py score --base 基础构建目录 --cpu-workers auto`。成分缺档或独立名单冲突会在导出或基础库验收时报出日期。BaoStock 采集失败时会列出未完成的证券和日期区间，修复连接后可重跑原命令。
+
 ### 按沪深 300 当时的成分训练
 
 准备与配置匹配的 `local/cache/csi300_membership_intervals.csv` 和相应基础资料后，运行下面的命令。v4 配置覆盖 2018 至 2025 年，在 `daily_model_eligibility` 中提供 `return_20`、`return_40` 和 `return_60`。旧库中的 `excess_` 列是相对指数的超额收益，如需个股收益可用下列配置重建。

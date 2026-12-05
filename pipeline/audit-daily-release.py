@@ -2,6 +2,7 @@ import json
 import sqlite3
 from pathlib import Path
 
+from membership import audit_frozen_membership
 from settings import ROOT
 from settings import HOLDOUT_START, HORIZONS, SETTINGS
 
@@ -172,6 +173,8 @@ with sqlite3.connect(DB) as db:
         ("600837", "2025-03-03", "2025-03-04"),
         ("601989", "2025-09-04", "2025-09-05"),
     ] if SETTINGS.get("reference_hs300") else []:
+        if not SETTINGS["start"] <= previous <= effective <= SETTINGS["end"]:
+            continue
         assert db.execute("SELECT can_open_position FROM daily_samples WHERE code=? AND day=?", (code,previous)).fetchone()[0]==1
         assert db.execute("SELECT count(*) FROM daily_samples WHERE code=? AND day=? AND can_open_position", (code,effective)).fetchone()[0]==0
     groups = {(r["split"], r["model_status"]): r["rows"] for r in model_status}
@@ -186,13 +189,21 @@ with sqlite3.connect(DB) as db:
         blockers.append("已评分样本缺少可核验股息率")
     if not SETTINGS.get("fixed_pool") and not all(groups.get((split, "eligible")) for split in ("development","holdout")):
         blockers.append("开发集或留出集为空")
-    pool_file=ROOT/"csi300-reconstruction-validation.json"
-    pool_validation=json.loads(pool_file.read_text(encoding="utf8")) if pool_file.exists() else {}
-    pool_ok=(
-        pool_validation.get("official_notices_checked")==19
-        and pool_validation.get("month_end_matches",0)+pool_validation.get("older_source_snapshots_matches",0)==96
-        and db.execute("SELECT COUNT(*) FROM (SELECT day FROM daily_samples GROUP BY day HAVING SUM(can_open_position)<>300)").fetchone()[0]==0
-    )
+    if SETTINGS.get("index_membership"):
+        try:
+            pool_validation = audit_frozen_membership(db, ROOT, SETTINGS)
+            pool_ok = True
+        except (ValueError, OSError, KeyError, TypeError) as error:
+            pool_validation = {"error": str(error)}
+            pool_ok = False
+    else:
+        pool_file = ROOT / "csi300-reconstruction-validation.json"
+        pool_validation = json.loads(pool_file.read_bytes()) if pool_file.exists() else {}
+        pool_ok = (
+            pool_validation.get("official_notices_checked") == 19
+            and pool_validation.get("month_end_matches", 0) + pool_validation.get("older_source_snapshots_matches", 0) == 96
+            and db.execute("SELECT COUNT(*) FROM (SELECT day FROM daily_samples GROUP BY day HAVING SUM(can_open_position)<>300)").fetchone()[0] == 0
+        )
     if not pool_ok and not SETTINGS.get("fixed_pool"):
         blockers.append("历史成分公告和逐日名单复核")
     report: dict[str, object] = dict(release_ready=not blockers, dividend_coverage=dividend_summary, coverage=coverage, fixed_window_eligibility=label_status,

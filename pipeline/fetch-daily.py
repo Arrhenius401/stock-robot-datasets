@@ -3,14 +3,43 @@ import json
 import socket
 import sys
 from datetime import date
+from types import SimpleNamespace
 
 import baostock as bs
+from baostock.common import contants, context
+from baostock.util import socketutil
 
 from collection_cache import DAY, SourceRequests, collection_lock, known_ranges, market_day, missing_ranges, publish
+from quote_retry import EofAwareSocket, RetryableQuoteError, query_with_retry
 from settings import BENCHMARK, CODES, REFRESH, ROOT, SETTINGS
 
-socket.setdefaulttimeout(40)
+socket.setdefaulttimeout(18)
 FIELDS = "date,open,high,low,close,volume,tradestatus,peTTM,pbMRQ"
+RETRYABLE_CODES = {
+    contants.BSERR_NO_LOGIN, contants.BSERR_SENDSOCK_FAIL, contants.BSERR_SENDSOCK_TIMEOUT,
+    contants.BSERR_RECVSOCK_FAIL, contants.BSERR_RECVSOCK_TIMEOUT,
+}
+
+
+def check_result(result):
+    if result is None:
+        raise RetryableQuoteError("BaoStock 未返回响应")
+    if result.error_code in RETRYABLE_CODES:
+        raise RetryableQuoteError(result.error_msg)
+    if result.error_code != "0":
+        raise RuntimeError(result.error_msg)
+
+
+def reconnect():
+    disconnect()
+    check_result(bs.login())
+
+
+def disconnect():
+    connection = getattr(context, "default_socket", None)
+    if connection is not None:
+        connection.close()
+        context.default_socket = None
 
 
 def query_chunks(gaps):
@@ -27,12 +56,12 @@ def query(code, fields, start, end, requests):
         result = bs.query_history_k_data_plus(code, fields, start_date=start.isoformat(),
                                               end_date=end.isoformat(), frequency="d", adjustflag="3")
         if result is None:
-            raise RuntimeError("BaoStock 未返回行情响应")
+            raise RetryableQuoteError("BaoStock 未返回行情响应")
+        check_result(result)
         rows = []
         while result.error_code == "0" and result.next():
             rows.append(result.get_row_data())
-        if result.error_code != "0":
-            raise RuntimeError(result.error_msg)
+        check_result(result)
         if any(len(row) != len(fields.split(",")) or not start.isoformat() <= row[0] <= end.isoformat()
                for row in rows):
             raise ValueError(f"行情响应字段或日期错误 {code}")
@@ -70,18 +99,22 @@ def main(start, step):
             gaps = missing_ranges(left, right, [] if REFRESH else covered)
             if not gaps:
                 continue
-            if not logged_in:
-                if bs.login().error_code != "0":
-                    raise RuntimeError("BaoStock 登录失败")
-                logged_in = True
-            try:
-                for a,b in query_chunks(gaps):
-                    try:
-                        added = query(code, ",".join(fields), a, b, requests)
-                    except RuntimeError as error:
-                        if "未登录" not in str(error) or bs.login().error_code != "0":
-                            raise
-                        added = query(code, ",".join(fields), a, b, requests)
+            for a, b in query_chunks(gaps):
+                def fetch_chunk():
+                    nonlocal logged_in
+                    if not logged_in:
+                        check_result(bs.login())
+                        logged_in = True
+                    return query(code, ",".join(fields), a, b, requests)
+
+                def reopen():
+                    nonlocal logged_in
+                    logged_in = False
+                    reconnect()
+                    logged_in = True
+
+                try:
+                    added = query_with_retry(fetch_chunk, reopen)
                     if REFRESH:
                         rows = {day: row for day,row in rows.items() if not a.isoformat() <= day <= b.isoformat()}
                     for row in added:
@@ -89,17 +122,24 @@ def main(start, step):
                     # 当天数据仍可能更新，下一次构建重新查当天。
                     if a < today:
                         covered.append((a, min(b, today - DAY)))
-                publish(path, dict(fields=fields, rows=[rows[k] for k in sorted(rows)]), covered)
-            except (RuntimeError, OSError, ValueError) as error:
-                failures.append(code)
-                print(code, str(error), flush=True)
+                    publish(path, dict(fields=fields, rows=[rows[k] for k in sorted(rows)]), covered)
+                except (RuntimeError, OSError, ValueError) as error:
+                    if isinstance(error, (OSError, RetryableQuoteError)):
+                        disconnect()
+                        logged_in = False
+                    failures.append(dict(code=code, start=a.isoformat(), end=b.isoformat()))
+                    print(code, a, b, str(error), flush=True)
+                    break
     finally:
         if logged_in:
             bs.logout()
-    print(json.dumps(dict(source="BaoStock", failed_symbols=failures, **requests.summary())))
+    print(json.dumps(dict(source="BaoStock", failed_symbols=sorted({item["code"] for item in failures}),
+                          failed_ranges=failures, **requests.summary())))
     return int(bool(failures))
 
 
 if __name__ == "__main__":
+    # SDK 只通过本模块引用创建连接，此处不修改进程中其他库的 socket。
+    socketutil.socket = SimpleNamespace(socket=EofAwareSocket, AF_INET=socket.AF_INET, SOCK_STREAM=socket.SOCK_STREAM)
     with collection_lock(ROOT, "baostock"):
         raise SystemExit(main(*map(int, sys.argv[1:])))
