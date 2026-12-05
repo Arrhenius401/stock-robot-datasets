@@ -440,6 +440,9 @@ def main():
         snapshot = work / "snapshot"
         snapshot.mkdir()
         codes = prepare_pool(cache, snapshot, args.symbols, settings)
+        events = cache / "corporate-actions.json"
+        shutil.copy2(events if events.is_file() else ROOT / "config/corporate-actions.json",
+                     snapshot / "corporate-actions.json")
         if settings["rejected"]:
             print("名单中未覆盖的代码", settings["rejected"], flush=True)
         stage_financial_evidence(snapshot)
