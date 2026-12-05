@@ -96,8 +96,15 @@ with sqlite3.connect(DB) as db:
                             ELSE 'eligible' END AS status
                 FROM daily_model_eligibility m WHERE m.can_open_position
             """)
+        db.execute("DROP VIEW IF EXISTS training_samples")
+        db.execute("DROP VIEW IF EXISTS training_candidates")
         db.execute("CREATE VIEW training_candidates AS " + " UNION ALL ".join(queries))
         db.execute("CREATE VIEW training_samples AS SELECT * FROM training_candidates WHERE status='eligible'")
+    # 仅本次审计使用。逐年覆盖、分类计数和一致性断言共享一次资格关联。
+    db.execute(f"""CREATE TEMP TABLE audit_members AS
+        SELECT day,code,split,model_status,missing_scores,missing_labels,
+               final,signal,signal_close,next_open,dividend_yield,{latest_endpoint}
+        FROM daily_model_eligibility WHERE can_open_position""")
     coverage = [dict(row) for row in db.execute(f"""
         SELECT substr(day,1,4) AS year, count(*) AS rows,
                sum(missing_scores OR final IS NULL OR signal IS NULL) AS missing_scores,
@@ -106,17 +113,19 @@ with sqlite3.connect(DB) as db:
                sum(NOT missing_scores AND final IS NOT NULL AND signal IS NOT NULL AND NOT missing_labels) AS both_complete,
                sum(split='development' AND {latest_endpoint} >= ?) AS crosses_holdout,
                sum(model_status='eligible') AS model_eligible
-        FROM daily_model_eligibility WHERE can_open_position GROUP BY 1 ORDER BY 1
+        FROM audit_members GROUP BY 1 ORDER BY 1
     """, (HOLDOUT_START,))]
     label_status = dict(db.execute("""
-        SELECT label_status,count(*) FROM daily_fixed_window_eligibility WHERE can_open_position GROUP BY 1
+        SELECT CASE WHEN next_open IS NULL THEN 'next_open_unavailable'
+                    WHEN missing_labels THEN 'window_close_unavailable'
+                    ELSE 'complete' END, count(*) FROM audit_members GROUP BY 1
     """).fetchall())
     model_status = [dict(row) for row in db.execute("""
-        SELECT split,model_status,count(*) AS rows FROM daily_model_eligibility WHERE can_open_position GROUP BY 1,2
+        SELECT split,model_status,count(*) AS rows FROM audit_members GROUP BY 1,2
     """)]
     assert sum(r["rows"] for r in coverage) == sum(label_status.values())
     assert db.execute(f"""
-        SELECT count(*) FROM daily_model_eligibility
+        SELECT count(*) FROM audit_members
         WHERE model_status='eligible' AND split='development'
           AND {latest_endpoint} >= ?
     """, (HOLDOUT_START,)).fetchone()[0] == 0
@@ -140,7 +149,7 @@ with sqlite3.connect(DB) as db:
             WHERE code='000001' AND disclosure_day='2022-03-10' AND day>'2022-04-27'
         """).fetchone()[0] == 0
     assert db.execute("""
-        SELECT count(*) FROM daily_model_eligibility
+        SELECT count(*) FROM audit_members
         WHERE model_status='eligible'
           AND (signal_close IS NULL OR next_open IS NULL OR missing_labels OR missing_scores OR dividend_yield IS NULL)
     """).fetchone()[0] == 0
@@ -193,7 +202,7 @@ with sqlite3.connect(DB) as db:
         report["financial_source"] = "东方财富财报"
         report["financial_date_policy"] = "按接口披露日使用接口当前返回值，保留接口更新时间"
         report["eligible_with_later_updates"] = dict(db.execute("""
-            SELECT model.split, count(*) FROM daily_model_eligibility model
+            SELECT model.split, count(*) FROM audit_members model
             JOIN interface_financial_days d USING(code,day)
             JOIN financial_snapshot_timing t USING(snapshot_id)
             WHERE model.model_status='eligible' AND t.latest_update >= d.day

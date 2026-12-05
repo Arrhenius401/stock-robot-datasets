@@ -3,6 +3,43 @@
 给程序一份股票名单和一段历史日期，它会生成一个 SQLite 数据库。每条训练样本回答一个问题：用某天收盘时的行情、估值和评分作判断，这只股票随后 20、40、60、120 或 250 个交易日的价格涨了多少？
 
 
+## 先建基础库，按实验选择评分
+
+在仓库根目录用已有的本地数据运行以下命令。基础构建依赖原始数据快照，使用 Python 标准库；默认沪深 300 五期限配置，也支持下文的自选名单和日期参数。
+
+```powershell
+$datasetPython = '../stock_robot/.venv/Scripts/python.exe'
+& $datasetPython dataset.py base --cache local/cache --output local/base-builds
+```
+
+打开终端打印的构建目录中的 `base.sqlite`。以下查询直接从行情样本读取 20 日收益标签，开发样本的标签结束日已经按构建配置排除跨入留出期的情况。
+
+```sql
+SELECT p.code, p.day, p.signal_close, f.volume, p.end_day, p.stock_return
+FROM price_samples p JOIN observation_facts f USING (code, day)
+WHERE p.horizon = 20 AND p.split = 'development'
+ORDER BY p.code, p.day;
+```
+
+需要规则评分时，将下例中的目录换成上一步打印的路径。`score` 验证基础库及快照清单，创建独立的带评分数据库。可用 `--reuse-scores-from` 指定同类旧库以按输入指纹复用。构建清单记录实际工作进程数。
+
+```powershell
+& $datasetPython dataset.py score --base local/base-builds/你的构建目录 --model-src ../stock_robot/src --cpu-workers auto
+```
+
+如果要在同一份基础库上研究不同的信号阈值，可为 `score` 增加 `--score-config thresholds.json`。例如，文件内容可以是 `{"thresholds":{"attack":8,"watch":5}}`。评分目录里的 `score-config.json` 和 `model-source/` 保存这一次实际使用的配置及模型源码。基础配置可省略 `thresholds`。
+
+`--cpu-workers auto` 按当前进程可使用的逻辑 CPU 数设置预算，自动档最多使用 8 个进程。也可指定 `--cpu-workers 4` 设置上限。评分清单记录实际工作进程、批次及复用行数。行情采集复用 BaoStock 登录会话，财报和分红采集按数据源限制网络请求频率。
+
+在新的带评分库中，按选定的模型指纹关联观察日。下面用 SQLite 绑定参数 `:fingerprint` 选择 `interface-daily-models.json` 中的模型，旧实验可直接读取原有的 `training_samples`。
+
+```sql
+SELECT p.code, p.day, p.stock_return, s.final, s.signal
+FROM price_samples p JOIN verified_daily_scores s USING (code, day)
+WHERE p.horizon = 20 AND s.fingerprint = :fingerprint
+ORDER BY p.code, p.day;
+```
+
 ## 用自己的股票名单生成训练库
 
 在本仓库根目录打开 PowerShell。下面假设 Stock Robot 主仓位于相邻的 `stock_robot` 目录，且已装好 Python 环境。准备好有权使用的基础数据，放在 `local/cache/`，其中包括证券基本资料、历史行业和评分所需资料。首次构建真实训练库需要这些输入。

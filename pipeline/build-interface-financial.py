@@ -13,15 +13,16 @@ from data.a_financial_sources import _model, _number
 from data.schemas import AnalysisContext, DimensionSufficiency, SufficiencyLevel
 
 from financial_evidence import FinancialEvidence
+from financial_periods import disclosed_periods
 from settings import ROOT as root
-from settings import SETTINGS, THRESHOLDS
+from settings import SETTINGS, scoring_thresholds
 
 target = root / "hs300-daily-interface-candidates.sqlite"
 source = "东方财富财报"
 loader = ConfigLoader()
 analyzer = FinancialAnalyzer()
 
-thresholds = THRESHOLDS
+thresholds = scoring_thresholds()
 
 def iso(raw):
     try:
@@ -69,28 +70,30 @@ def build():
             DELETE FROM verified_daily_financial;
             DELETE FROM daily_financial_catalog;
         """)
+        has_facts = db.execute("SELECT 1 FROM sqlite_schema WHERE name='financial_reports'").fetchone()
         for (code,) in db.execute("SELECT DISTINCT code FROM daily_samples WHERE can_open_position"):
             file = root / "eastmoney-financial-snapshots" / f"{code}.json"
             days = db.execute("SELECT day FROM daily_samples WHERE code=? AND can_open_position ORDER BY day", (code,)).fetchall()
             if not file.exists():
                 stats["missing_issuer"] += len(days)
                 continue
-            reports = {}
-            for row in json.loads(file.read_bytes()):
-                period, notice, update = (iso(row.get(k)) for k in ("REPORT_DATE", "NOTICE_DATE", "UPDATE_DATE"))
-                if period and notice and period < notice:
-                    reports[period] = (notice, update, row)
-            periods = sorted(reports, reverse=True)
-            annual_periods = [p for p in periods if p.endswith("12-31")]
+            if has_facts:
+                reports = {period: (notice, update or "", json.loads(raw)) for period, notice, update, raw in
+                           db.execute("""SELECT period,notice,updated,payload FROM financial_reports
+                                         WHERE code=? AND period<notice""", (code,))}
+            else:
+                reports = {}
+                for row in json.loads(file.read_bytes()):
+                    period, notice, update = (iso(row.get(k)) for k in ("REPORT_DATE", "NOTICE_DATE", "UPDATE_DATE"))
+                    if period and notice and period < notice:
+                        reports[period] = (notice, update, row)
             versions = sorted(history.get(code, []))
             version_dates = [r[0] for r in versions]
             catalog_rows = []
             scores = []
             linked = []
             snapshots = {}
-            for (day,) in days:
-                period = next((p for p in periods if reports[p][0] < day), None)
-                annual = next((p for p in annual_periods if reports[p][0] < day), None)
+            for (day,), period, annual in disclosed_periods(reports, days):
                 catalog_rows.append((code, day, period, reports[period][0] if period else None,
                                      annual, reports[annual][0] if annual else None))
                 index = bisect_right(version_dates, day) - 1

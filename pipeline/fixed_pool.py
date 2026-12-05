@@ -51,6 +51,11 @@ def prepare_pool(cache, work, filename, settings):
             source = cache / folder / f"{name}.json"
             if source.exists():
                 shutil.copy2(source, work / folder / source.name)
+                marker = source.parent / ".coverage" / source.name
+                if marker.exists():
+                    metadata_dir = work / folder / ".coverage"
+                    metadata_dir.mkdir(exist_ok=True)
+                    shutil.copy2(marker, metadata_dir / source.name)
     proofs = cache / "verified-prelisting-dividends.json"
     if proofs.exists():
         records = [p for p in json.loads(proofs.read_bytes()) if p["code"] in selected

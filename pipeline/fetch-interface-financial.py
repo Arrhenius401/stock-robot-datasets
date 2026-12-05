@@ -2,30 +2,44 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
-from pathlib import Path
+from threading import local
 
-from requests import RequestException
+from requests import RequestException, Session
 
-from data.a_financial_sources import _EM_MAIN, _em_rows, _json
+from data.a_financial_sources import _EM_MAIN, _em_rows
 
+from collection_cache import DAY, SourceRequests, collection_lock, known_ranges, market_day, missing_ranges, publish
 from settings import CODES, REFRESH, ROOT as root, SETTINGS
 output = root / "eastmoney-financial-snapshots"
 output.mkdir(exist_ok=True)
 
 
-def fetch(symbol):
+sessions = local()
+requests = SourceRequests(0.10)
+
+
+def fetch_range(symbol, start, end):
     market, code = symbol.split(".")
-    path = output / f"{code}.json"
-    if path.exists() and not REFRESH:
-        return None
-    try:
-        payload = _json(_EM_MAIN, {
+    if not hasattr(sessions, "session"):
+        sessions.session = Session()
+    page = 1
+    result = {}
+    while True:
+        params = {
             "type": "RPT_F10_FINANCE_MAINFINADATA", "sty": "ALL",
-            "filter": f'(SECUCODE="{code}.{market.upper()}")(REPORT_DATE>=\'{SETTINGS["financial_start"]}\')(REPORT_DATE<=\'{SETTINGS["end"]}\')',
-            "p": "1", "ps": "100", "sr": "-1", "st": "REPORT_DATE",
+            "filter": f"""(SECUCODE="{code}.{market.upper()}")(REPORT_DATE>='{start}')(REPORT_DATE<='{end}')""",
+            "p": str(page), "ps": "100", "sr": "-1", "st": "REPORT_DATE",
             "source": "HSF10", "client": "PC",
-        })
-        responses = payload["result"]["data"]
+        }
+        with requests.request():
+            response = sessions.session.get(_EM_MAIN, params=params, timeout=10)
+            response.raise_for_status()
+            payload = response.json()
+            if page == 1 and payload.get("code") == 9201 and payload.get("message") == "返回数据为空":
+                return result
+            if payload.get("success") is False:
+                raise ValueError("东财财报请求失败")
+            responses = payload["result"]["data"]
         cny = [row for row in responses if row.get("CURRENCY") == "CNY"]
         checked = {**payload, "result": {**payload["result"], "data": cny}}
         rows = _em_rows(checked, code, main=True)
@@ -36,11 +50,48 @@ def fetch(symbol):
                 if row.get("SECUCODE") != f"{code}.{market.upper()}" or period in rows:
                     raise ValueError("财报标的或同报告期币种冲突")
                 rows[period] = row
-        if not rows or len(rows) >= 100:
-            raise ValueError("历史财务响应为空或达到分页上限")
-        pending = path.with_suffix(".part")
-        pending.write_text(json.dumps(list(rows.values()), ensure_ascii=False, allow_nan=False), encoding="utf8")
-        pending.replace(path)
+        if any(not start <= period <= end or period in result for period in rows):
+            raise ValueError("财报响应越界或分页重复")
+        result.update(rows)
+        if page > 1 and not responses:
+            raise ValueError("财报分页提前返回空页")
+        pages = payload["result"].get("pages")
+        last_page = page >= int(pages) if pages is not None else len(responses) < 100
+        if last_page:
+            count = payload["result"].get("count")
+            if count is not None and len(result) != int(count):
+                raise ValueError("财报分页总行数不符")
+            return result
+        if not responses:
+            raise ValueError("财报分页提前返回空页")
+        page += 1
+
+
+def fetch(symbol):
+    _, code = symbol.split(".")
+    path = output / f"{code}.json"
+    try:
+        raw = path.read_bytes() if path.is_file() else None
+        rows = {date.fromisoformat(r["REPORT_DATE"][:10]): r for r in json.loads(raw)} if raw else {}
+        first = date.fromisoformat(SETTINGS["financial_start"])
+        # 下一报告期可能已经结束但尚未披露，跨日后重新检查尾段。
+        live_from = max(rows) + DAY if rows else first
+        covered = known_ranges(path, raw, live_from=live_from)
+        today = market_day()
+        last = min(today, date.fromisoformat(SETTINGS["end"]))
+        gaps = missing_ranges(first, last, [] if REFRESH else covered)
+        if not gaps:
+            return None
+        for start, end in gaps:
+            fetched = fetch_range(symbol, start, end)
+            if REFRESH:
+                rows = {period: row for period,row in rows.items() if not start <= period <= end}
+            rows.update(fetched)
+            if start < today:
+                covered.append((start, min(end, today - DAY)))
+        if not rows:
+            raise ValueError("未取得财报")
+        publish(path, [rows[k] for k in sorted(rows, reverse=True)], covered)
         return code, len(rows)
     except (RequestException, ValueError, TypeError, KeyError, OSError) as error:
         return code, type(error).__name__, str(error)
@@ -48,12 +99,13 @@ def fetch(symbol):
 
 if __name__ == "__main__":
     symbols = sorted(set(CODES))
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    with collection_lock(root, "eastmoney"), ThreadPoolExecutor(max_workers=8) as pool:
         failures = 0
         for result in pool.map(fetch, symbols):
             if result is None:
                 continue
             failures += len(result) == 3
             print(*result, flush=True)
+    print(json.dumps(dict(source="东财财报", failed_symbols=failures, **requests.summary())))
     if failures:
         raise SystemExit(1)

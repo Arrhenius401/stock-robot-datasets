@@ -13,4 +13,5 @@ REFRESH = os.environ.get("DATASET_REFRESH") == "1"
 
 CODES = tuple(filter(None, os.environ.get("DATASET_CODES", "").split(",")))
 
-THRESHOLDS = {name: float(value) for name, value in SETTINGS["thresholds"].items()}
+def scoring_thresholds():
+    return {name: float(value) for name, value in SETTINGS["thresholds"].items()}
