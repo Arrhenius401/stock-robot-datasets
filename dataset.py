@@ -23,6 +23,7 @@ from itertools import zip_longest
 from pathlib import Path
 
 from pipeline.fixed_pool import fixed_settings, prepare_pool, supplement_industry
+from pipeline.data_gap_repair import repair_industry_history, repair_snapshot
 from pipeline.membership import read_membership
 
 ROOT = Path(__file__).resolve().parent
@@ -288,6 +289,10 @@ def main():
     parser.add_argument("--holdout-start")
     parser.add_argument("--offline", action="store_true", help="仅使用现有缓存构建固定股票池")
     parser.add_argument("--cache", type=Path, default=LOCAL / "cache")
+    parser.add_argument("--repair-evidence", type=Path,
+                        help="按已核验的分红和市净率证据补齐构建快照")
+    parser.add_argument("--sw-industry-source", type=Path,
+                        help="包含申万个股行业历史和 2021 版行业字典工作簿的目录")
     parser.add_argument("--model-src", type=Path, default=LOCAL / "model/src")
     parser.add_argument("--baseline", type=Path, default=LOCAL / "baseline" / DB_NAME)
     parser.add_argument("--reuse-scores-from", type=Path, help="从已有构建按输入指纹增量复用评分")
@@ -303,6 +308,8 @@ def main():
         parser.error("score 需要 --base 指定已建基础库目录")
     if args.score_config and args.action != "score":
         parser.error("--score-config 仅适用于 score")
+    if (args.repair_evidence or args.sw_industry_source) and args.action not in ("base", "build", "reproduce"):
+        parser.error("补值证据选项适用于 base、build 和 reproduce")
     if args.base:
         if args.config or args.symbols:
             parser.error("score 使用基础库的快照配置")
@@ -466,6 +473,27 @@ def main():
             frozen_config = work / "index-build-config.json"
             write_json(frozen_config, settings)
             env["DATASET_CONFIG"] = str(frozen_config)
+    if not args.base:
+        evidence_path = args.repair_evidence or cache / "data-gap-evidence.json"
+        industry_source = args.sw_industry_source or cache / "sw-industry-source"
+        audit = {}
+        codes = None
+        if args.repair_evidence or evidence_path.is_file() or industry_source.is_dir() or args.sw_industry_source:
+            codes = set(settings["symbols"]) if args.symbols else {
+                symbol.split(".")[1] for symbol in required_codes(work, settings, pool_input)
+            }
+        if args.repair_evidence or evidence_path.is_file():
+            evidence = json.loads(evidence_path.read_bytes())
+            write_json(work / "data-gap-evidence.json", evidence)
+            if args.symbols:
+                write_json(snapshot / "data-gap-evidence.json", evidence)
+            audit.update(repair_snapshot(work, evidence, codes))
+        if industry_source.is_dir() or args.sw_industry_source:
+            audit["industry_history_repaired"] = repair_industry_history(work, industry_source, codes)
+            if args.symbols:
+                shutil.copytree(work / "sw-industry-source", snapshot / "sw-industry-source")
+        if audit:
+            write_json(work / "data-gap-repair-audit.json", audit)
     elapsed["stage_input"] = round(perf_counter() - started, 3)
     if args.action == "base":
         write_json(work / "base-config.json", settings)

@@ -135,6 +135,10 @@ ORDER BY code, day;
 
 `base` 的发布指针给出 SQLite 路径。需要规则分数时，再对该基础库执行 `dataset.py score --base 基础构建目录 --cpu-workers auto`。成分缺档或独立名单冲突会在导出或基础库验收时报出日期。BaoStock 采集失败时会列出未完成的证券和日期区间，修复连接后可重跑原命令。
 
+构建时加上 `--repair-evidence config/data-gap-evidence.json`，可应用已核验的分红和历史市净率修复。同一份证据可以用于不同股票池，构建只处理当前股票池内的证券。原始缓存保留原始记录，构建目录中的 `data-gap-repair-audit.json` 记录本次应用的证据和计算结果。用构建快照重跑时，入口会读取其中保存的 `data-gap-evidence.json`。
+
+如需补入申万行业历史，加上 `--sw-industry-source 工作簿目录`，目录中放置申万发布的 `StockClassifyUse_stock.xls` 和 `SwClassCode_2021.xls`。入口保留已有行业区间，补入原先缺失的历史记录，并随构建保存工作簿。2021 版行业字典适用于该版生效后的记录。
+
 ### 按沪深 300 当时的成分训练
 
 准备与配置匹配的 `local/cache/csi300_membership_intervals.csv` 和相应基础资料后，运行下面的命令。v4 配置覆盖 2018 至 2025 年，在 `daily_model_eligibility` 中提供 `return_20`、`return_40` 和 `return_60`。旧库中的 `excess_` 列是相对指数的超额收益，如需个股收益可用下列配置重建。
