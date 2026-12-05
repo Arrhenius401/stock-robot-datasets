@@ -132,3 +132,33 @@ def repair_industry_history(root, source, codes):
     document["repair_source_sha256"] = evidence
     replace_json(path, document)
     return dict(sorted(additions.items()))
+
+
+def repair_industry_names(root, periods, codes):
+    """用对应版本的行业代码表补行业名，保留原有已确认的名称。"""
+    path = root / "sw-industry-coverage.json"
+    document = json.loads(path.read_bytes())
+    repaired = defaultdict(int)
+    for period in periods:
+        start, end = period["start"], period["end"]
+        if date.fromisoformat(start) >= date.fromisoformat(end) or not period["source"]:
+            raise ValueError("行业代码表的适用区间或来源无效")
+        names = period["names"]
+        for code in codes:
+            rows = sorted(document["history"].get(code, ()))
+            if not rows:
+                continue
+            additions = []
+            for index, row in enumerate(rows):
+                effective, updated, industry, name = row
+                if name is not None or not start <= effective < end or industry not in names:
+                    continue
+                row[3] = names[industry]
+                repaired[code] += 1
+                if index + 1 == len(rows) or rows[index + 1][0] > end:
+                    additions.append([end, updated, industry, None])
+            if additions:
+                document["history"][code] = sorted([*rows, *additions])
+    if repaired:
+        replace_json(path, document)
+    return dict(sorted(repaired.items()))

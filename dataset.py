@@ -23,7 +23,7 @@ from itertools import zip_longest
 from pathlib import Path
 
 from pipeline.fixed_pool import fixed_settings, prepare_pool, supplement_industry
-from pipeline.data_gap_repair import repair_industry_history, repair_snapshot
+from pipeline.data_gap_repair import repair_industry_history, repair_industry_names, repair_snapshot
 from pipeline.membership import read_membership
 
 ROOT = Path(__file__).resolve().parent
@@ -477,6 +477,7 @@ def main():
         evidence_path = args.repair_evidence or cache / "data-gap-evidence.json"
         industry_source = args.sw_industry_source or cache / "sw-industry-source"
         audit = {}
+        evidence = {}
         codes = None
         if args.repair_evidence or evidence_path.is_file() or industry_source.is_dir() or args.sw_industry_source:
             codes = set(settings["symbols"]) if args.symbols else {
@@ -492,6 +493,8 @@ def main():
             audit["industry_history_repaired"] = repair_industry_history(work, industry_source, codes)
             if args.symbols:
                 shutil.copytree(work / "sw-industry-source", snapshot / "sw-industry-source")
+        if periods := evidence.get("industry_name_periods"):
+            audit["industry_names_repaired"] = repair_industry_names(work, periods, codes)
         if audit:
             write_json(work / "data-gap-repair-audit.json", audit)
     elapsed["stage_input"] = round(perf_counter() - started, 3)

@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from pipeline.data_gap_repair import repair_snapshot
+from pipeline.data_gap_repair import repair_industry_names, repair_snapshot
 
 
 def test_price_to_book_uses_published_equity_and_preserves_provider_values(tmp_path):
@@ -28,3 +28,24 @@ def test_price_to_book_uses_published_equity_and_preserves_provider_values(tmp_p
     rules["price_to_book"][0]["disclosure"] = "2024-04-30"
     with pytest.raises(ValueError, match="披露"):
         repair_snapshot(tmp_path, rules, {"000001"})
+
+
+def test_industry_name_stays_within_dictionary_version(tmp_path):
+    path = tmp_path / "sw-industry-coverage.json"
+    path.write_text(json.dumps({"history": {
+        "000001": [["2013-01-01", "2013-01-02", "420201", None],
+                   ["2015-01-01", "2015-01-02", "720101", None]],
+        "000002": [["2015-01-01", "2015-01-02", "720101", "原有分类"]],
+    }}), encoding="utf-8")
+    period = {"start": "2014-02-21", "end": "2021-07-30", "source": "dictionary",
+              "names": {"420201": "交通运输", "720101": "传媒"}}
+
+    assert repair_industry_names(tmp_path, [period], {"000001", "000002"}) == {"000001": 1}
+    history = json.loads(path.read_bytes())["history"]
+    assert history["000001"] == [
+        ["2013-01-01", "2013-01-02", "420201", None],
+        ["2015-01-01", "2015-01-02", "720101", "传媒"],
+        ["2021-07-30", "2015-01-02", "720101", None],
+    ]
+    assert history["000002"][0][3] == "原有分类"
+    assert repair_industry_names(tmp_path, [period], {"000001", "000002"}) == {}
