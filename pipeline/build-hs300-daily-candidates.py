@@ -28,7 +28,7 @@ def main():
     if not indices:
         raise ValueError("观察区间没有已知交易日")
     fixed = SETTINGS.get("fixed_pool", False)
-    if not fixed and indices[-1] + max(HORIZONS) >= len(calendar):
+    if not (fixed or SETTINGS.get("per_window_training")) and indices[-1] + max(HORIZONS) >= len(calendar):
         raise ValueError("历史指数配置缺少完整的标签日历")
     intervals = defaultdict(list)
     with (ROOT / "csi300_membership_intervals.csv").open(encoding="utf-8-sig") as source:

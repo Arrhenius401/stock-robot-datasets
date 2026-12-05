@@ -18,13 +18,6 @@
   },
   "reference_hs300": true,
   "historical_scoring_template": "template-evidence.json",
-  "annual_roe_not_applicable": {
-    "600074": {
-      "2017-12-31": {
-        "notice": "2018-04-28",
-        "source": "https://money.finance.sina.com.cn/corp/view/vCB_AllBulletinDetail.php?id=4398407&stockid=600074"
-      }
-    }
-  },
+  "use_disclosed_roe_status": true,
   "financial_version_policy": "interface_disclosed"
 }

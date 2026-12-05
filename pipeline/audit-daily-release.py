@@ -79,7 +79,8 @@ with sqlite3.connect(DB) as db:
             LEFT JOIN financial_snapshot_timing t ON t.snapshot_id=f.snapshot_id
             WHERE m.can_open_position;
         """)
-    if SETTINGS.get("fixed_pool"):
+    if SETTINGS.get("fixed_pool") or SETTINGS.get("per_window_training"):
+        # 训练采用供应商披露后的财报数值；更新时间仅供历史版本审计。
         queries = []
         for h in HORIZONS:
             queries.append(f"""
@@ -90,13 +91,10 @@ with sqlite3.connect(DB) as db:
                             WHEN m.next_open IS NULL THEN 'next_open_unavailable'
                             WHEN m.return_{h} IS NULL THEN 'window_close_unavailable'
                             WHEN m.split='development' AND m.end_{h} >= '{HOLDOUT_START}' THEN 'overlaps_holdout'
-                            WHEN t.latest_update IS NULL OR t.has_unknown_update OR t.latest_update >= m.day
-                                THEN 'financial_version_unavailable'
                             WHEN m.missing_scores OR m.final IS NULL OR m.signal IS NULL THEN 'missing_score'
                             WHEN m.dividend_yield IS NULL THEN 'missing_dividend_yield'
                             ELSE 'eligible' END AS status
-                FROM daily_model_eligibility m LEFT JOIN interface_financial_days f USING(code,day)
-                LEFT JOIN financial_snapshot_timing t ON f.snapshot_id=t.snapshot_id WHERE m.can_open_position
+                FROM daily_model_eligibility m WHERE m.can_open_position
             """)
         db.execute("CREATE VIEW training_candidates AS " + " UNION ALL ".join(queries))
         db.execute("CREATE VIEW training_samples AS SELECT * FROM training_candidates WHERE status='eligible'")

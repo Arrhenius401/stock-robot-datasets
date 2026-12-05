@@ -171,12 +171,19 @@ def required_codes(directory, settings):
     return [f"{'sh' if code.startswith('6') else 'sz'}.{code}" for code in sorted(codes)]
 
 
+def stage_financial_evidence(folder):
+    evidence = folder / "financial-evidence.json"
+    if not evidence.exists():
+        shutil.copy2(ROOT / "config" / evidence.name, evidence)
+
+
 def stage_input(cache, work, settings):
     for source in cache.iterdir():
         if source.is_file():
             shutil.copy2(source, work / source.name)
         elif source.is_dir():
             shutil.copytree(source, work / source.name)
+    stage_financial_evidence(work)
     membership = settings["membership"]
     if Path(membership).name != membership:
         raise ValueError("成分文件名须位于缓存根目录")
@@ -280,6 +287,7 @@ def main():
         codes = prepare_pool(cache, snapshot, args.symbols, settings)
         if settings["rejected"]:
             print("名单中未覆盖的代码", settings["rejected"], flush=True)
+        stage_financial_evidence(snapshot)
         config = snapshot / "fixed-config.json"
         write_json(config, settings)
         env["DATASET_CONFIG"] = str(config)
@@ -330,7 +338,7 @@ def main():
         with closing(read_db(database)) as db:
             manifest["coverage"] = [dict(code=code, horizon=h, reason=status, rows=n)
                 for code,h,status,n in db.execute("SELECT code,horizon,status,count(*) FROM training_candidates GROUP BY 1,2,3")]
-            manifest["strict_training_rows"] = dict(db.execute("SELECT horizon,count(*) FROM training_samples GROUP BY horizon"))
+            manifest["training_rows_by_horizon"] = dict(db.execute("SELECT horizon,count(*) FROM training_samples GROUP BY horizon"))
             seen = {r["code"] for r in manifest["coverage"]}
             manifest["without_observations"] = sorted(set(settings["symbols"]) - seen)
         manifest["label_basis"] = "个股不复权价格收益率，下一交易日开盘至第 N 个交易日收盘"

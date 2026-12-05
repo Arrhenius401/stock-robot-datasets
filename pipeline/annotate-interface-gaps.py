@@ -7,11 +7,12 @@ from collections import Counter
 from contextlib import closing
 from datetime import date, timedelta
 from functools import lru_cache
-from pathlib import Path
+from itertools import groupby
 
+from financial_evidence import FinancialEvidence
 from settings import HORIZONS, ROOT, SETTINGS
 DATABASE = ROOT / "hs300-daily-interface-candidates.sqlite"
-ANNUAL_REPORT = "https://money.finance.sina.com.cn/corp/view/vCB_AllBulletinDetail.php?id=4398407&stockid=600074"
+
 
 
 @lru_cache(maxsize=32)
@@ -68,40 +69,36 @@ def collect_price_issues(db):
 
 
 def collect_financial_issues(db):
-    report_path = ROOT / "eastmoney-financial-snapshots" / "600074.json"
-    reports = json.loads(report_path.read_bytes()) if report_path.is_file() else []
-    report = next(
-        (row for row in reports if str(row["REPORT_DATE"])[:10] == "2017-12-31"), None
-    )
-    if report is not None and report["ROEJQ"] is None:
-        notice = report["NOTICE_DATE"][:10]
-        for code, day in db.execute("""
-            SELECT c.code, c.day FROM daily_financial_catalog c
-            LEFT JOIN verified_daily_financial f USING(code, day)
-            WHERE c.code='600074' AND c.annual_period='2017-12-31'
-              AND c.annual_date=? AND f.code IS NULL
-        """, (notice,)):
-            yield (
-                code, day, "annual_roe", f"sh.{code}", "not_applicable", notice,
-                f"东财 ROEJQ 为空，2017 年年报文字版列为不适用。{ANNUAL_REPORT}",
-            )
-
+    facts = FinancialEvidence(ROOT, SETTINGS)
     history = json.loads((ROOT / "sw-industry-coverage.json").read_bytes())["history"]
-    versions = sorted(history.get("000629", []))
-    start_days = [row[0] for row in versions]
-    for code, day in db.execute("""
-        SELECT c.code, c.day FROM daily_financial_catalog c
+    rows = db.execute("""
+        SELECT c.code, c.day, c.annual_period, c.annual_date FROM daily_financial_catalog c
         LEFT JOIN verified_daily_financial f USING(code, day)
-        WHERE c.code='000629' AND c.latest_report_period IS NOT NULL
-          AND c.annual_period IS NOT NULL AND f.code IS NULL
-    """):
-        idx = bisect_right(start_days, day) - 1
-        if idx >= 0 and versions[idx][2:] == ["210301", None]:
-            yield (
-                code, day, "financial_template", f"sz.{code}", "unresolved_mapping",
-                None, "申万历史行业 210301 其他采掘，现行评分模板映射未确认",
-            )
-
+        WHERE c.latest_report_period IS NOT NULL AND c.annual_period IS NOT NULL AND f.code IS NULL
+        ORDER BY c.code, c.day
+    """)
+    for code, days in groupby(rows, key=lambda row: row[0]):
+        instrument = f"{'sh' if code.startswith('6') else 'sz'}.{code}"
+        versions = sorted(history.get(code, []))
+        starts = [row[0] for row in versions]
+        path = ROOT / "eastmoney-financial-snapshots" / f"{code}.json"
+        reports = {(str(r["REPORT_DATE"])[:10], str(r["NOTICE_DATE"])[:10]): r
+                   for r in json.loads(path.read_bytes())} if path.is_file() else {}
+        for _, day, period, notice in days:
+            report = reports.get((period, notice))
+            if report is not None:
+                _, _, record = facts.annual_roe(code, period, notice, report, "东方财富财报")
+                if record:
+                    yield (code, day, "annual_roe", instrument, "not_applicable", notice,
+                           f"东财 ROEJQ 为空，{period[:4]} 年年报文字版列为不适用。{record['source']}")
+            idx = bisect_right(starts, day) - 1
+            if idx >= 0:
+                historic_code, name = versions[idx][2:]
+                industry, _ = facts.industry(code, historic_code, name)
+                label = facts.names.get(historic_code)
+                if label and not industry:
+                    yield (code, day, "financial_template", instrument, "unresolved_mapping",
+                           None, f"申万历史行业 {historic_code} {label}，现行评分模板映射未确认")
 
 
 @lru_cache(maxsize=8)
