@@ -1,0 +1,18 @@
+[
+  {
+    "old_code": "600270",
+    "new_code": "601598",
+    "suspended_from": "2018-12-13",
+    "record_day": "2018-12-27",
+    "delisted_day": "2018-12-28",
+    "issued_day": "2019-01-10",
+    "tradable_from": "2019-01-18",
+    "numerator": 38225,
+    "denominator": 10000,
+    "sources": [
+      "https://www.hkexnews.hk/listedco/listconews/sehk/2018/1203/ltn201812032521_c.pdf",
+      "https://www.sse.com.cn/disclosure/announcement/general/c/c_20181225_4698811.shtml",
+      "https://vip.stock.finance.sina.com.cn/corp/view/vISSUE_MarketBulletinDetail.php?id=4990470&stockid=601598"
+    ]
+  }
+]

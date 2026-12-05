@@ -7,6 +7,7 @@ from bisect import bisect_right
 from contextlib import closing
 from datetime import date
 
+from corporate_actions import build_corporate_actions
 from dividend_facts import dividend_events, trailing_yield
 from financial_periods import disclosed_periods
 from membership import audit_frozen_membership
@@ -110,6 +111,7 @@ def main():
                 open REAL,high REAL,low REAL,close REAL,volume REAL,tradestatus TEXT,PRIMARY KEY(code,day)) WITHOUT ROWID;
         """)
         build_facts(db)
+        build_corporate_actions(db, ROOT / "corporate-actions.json")
         queries = []
         for h in HORIZONS:
             queries.append(f"""SELECT code,day,split,{h} AS horizon,end_{h} AS end_day,

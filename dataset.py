@@ -237,6 +237,8 @@ def stage_input(cache, work, settings, pool_input=None):
         elif source.is_dir():
             shutil.copytree(source, work / source.name, copy_function=stage_file)
     stage_financial_evidence(work)
+    if not (work / "corporate-actions.json").exists():
+        shutil.copy2(ROOT / "config/corporate-actions.json", work / "corporate-actions.json")
     membership = settings["membership"]
     if Path(membership).name != membership:
         raise ValueError("成分文件名须位于缓存根目录")
