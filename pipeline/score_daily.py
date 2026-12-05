@@ -90,7 +90,10 @@ dividend_records = {
 prelisting_evidence = root / "verified-prelisting-dividends.json"
 for proof in read(prelisting_evidence) if prelisting_evidence.exists() else []:
     code = proof["code"]
-    records = dividend_records[code]
+    # 证据文件可供不同股票池共用，只校验当前快照收录的分红源文件。
+    records = dividend_records.get(code)
+    if records is None:
+        continue
     matches = [
         row for row in records
         if str(row.get("报告期", ""))[:10] == proof["period"]
