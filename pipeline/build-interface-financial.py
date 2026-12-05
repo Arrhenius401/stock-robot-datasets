@@ -98,7 +98,7 @@ def build():
                                      annual, reports[annual][0] if annual else None))
                 index = bisect_right(version_dates, day) - 1
                 industry_code, industry = versions[index][2:] if index >= 0 else (None, None)
-                industry, mapping = facts.industry(code, industry_code, industry)
+                industry, mapping = facts.industry(code, industry_code, industry, day)
                 if not period or not annual or not industry:
                     stats["missing_period_or_industry"] += 1
                     continue
@@ -113,6 +113,8 @@ def build():
                     stats["unsupported_currency"] += 1
                     continue
                 key = (period, annual, tuple(relevant), industry)
+                if mapping and "start" in mapping:
+                    key += (mapping["start"], mapping["end"])
                 if key not in snapshots:
                     dates = {p: dict(notice=reports[p][0], update=reports[p][1]) for p in sorted(required)}
                     available = max(reports[p][0] for p in required)
@@ -129,13 +131,22 @@ def build():
                                                       basis="年报明确披露年度加权 ROE 不适用")
                     if index >= 0 and versions[index][3] is None:
                         evidence["historical_industry_code"] = industry_code
-                        if mapping:
-                            evidence["industry_template_mapping"] = mapping
+                    if mapping:
+                        evidence["industry_template_mapping"] = mapping
                     ctx = AnalysisContext(symbol=code, name=code, sw_industry=industry,
                                           financial_data=evidence["financial_data"],
                                           financial_scoring_facts={"annual_roe": evidence["annual_roe"]})
                     ctx.sufficiency.financial = DimensionSufficiency(level=SufficiencyLevel.PARTIAL)
-                    result = analyzer.analyze(ctx, load_stock_scoring_config(ctx, loader))
+                    config = load_stock_scoring_config(ctx, loader)
+                    if mapping and (alternative := mapping.get("equivalent_template")):
+                        other = loader.load(alternative)
+                        comparable = [
+                            {**template, "meta": {k: v for k, v in template["meta"].items() if k != "cache_key"}}
+                            for template in (config, other)
+                        ]
+                        if comparable[0] != comparable[1]:
+                            raise ValueError(f"评分模板参数不同，无法补齐行业 {code} {day}")
+                    result = analyzer.analyze(ctx, config)
                     basis = result.metrics["scoring_basis"]
                     if result.score is None or not 0 < basis["available_max"] == basis["eligible_max"]:
                         snapshots[key] = None

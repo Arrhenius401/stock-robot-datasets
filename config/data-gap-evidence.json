@@ -538,6 +538,43 @@
         "450401": "商贸零售",
         "620403": "建筑装饰"
       }
+    },
+    {
+      "start": "2012-04-27",
+      "end": "2014-02-21",
+      "include_carry_in": true,
+      "symbols": [
+        "603000"
+      ],
+      "source": "https://vip.stock.finance.sina.com.cn/corp/view/vISSUE_RaiseExplanationDetail.php?id=902380&stockid=603000",
+      "crosscheck_source": "https://static.cninfo.com.cn/finalpage/2014-05-28/64073980.PDF#page=7",
+      "basis": "招股书明确互联网新闻信息服务业务，年度报告确认新闻内容仍为核心。只为人民网的旧行业代码选择传媒评分模板，源行业代码保持原值。",
+      "names": {
+        "470201": "传媒"
+      }
+    }
+  ],
+  "scoring_template_fallbacks": [
+    {
+      "code": "001979",
+      "start": "2015-12-30",
+      "end": "2016-01-07",
+      "scoring_template": "房地产",
+      "classification_scheme": "证监会上市公司行业分类",
+      "classification_code": "K",
+      "source": "https://vip.stock.finance.sina.com.cn/corp/view/vCB_AllBulletinDetail.php?id=2123112&stockid=001979",
+      "basis": "同期上市公告书明确所属行业为房地产业。只在申万个股记录生效前用公告选择评分模板。"
+    },
+    {
+      "code": "600804",
+      "start": "2013-01-04",
+      "end": "2014-02-21",
+      "historic_industry_code": "470203",
+      "scoring_template": "传媒",
+      "equivalent_template": "通信",
+      "source": "https://epaper.stcn.com/paper/zqsb/page/1/2014-02/12/A014/20140212A014_pdf.pdf#page=1",
+      "crosscheck_source": "https://pdf.dfcfw.com/pdf/H3_AP201310080004450552_1.pdf?1601212226000.pdf=#page=1",
+      "basis": "同期有传媒和通信两种模板依据，原始行业保留其他网络服务。仅在现有两套模板的评分配置一致时应用。"
     }
   ]
 }

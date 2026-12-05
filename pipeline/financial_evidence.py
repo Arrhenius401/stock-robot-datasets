@@ -1,9 +1,9 @@
 """根据输入快照解析财报披露证据和申万历史行业。"""
 
 import json
+from datetime import date
 
 from data.a_financial_sources import _number
-
 
 # 申万 2021 版修订说明第 17 页。旧代码用于当前计分模板匹配。
 # https://wxweb.swsresearch.com/swsreport/2021_08/328340.pdf#page=17
@@ -26,6 +26,17 @@ class FinancialEvidence:
         supplements = root / "eastmoney-announced-annual-roe.json"
         self.supplements = json.loads(supplements.read_bytes()) if supplements.exists() else {}
         self.mappings = {}
+        self.template_fallbacks = {}
+        repair_file = root / "data-gap-evidence.json"
+        if repair_file.is_file():
+            for record in json.loads(repair_file.read_bytes()).get("scoring_template_fallbacks", ()):
+                start, end = record["start"], record["end"]
+                if date.fromisoformat(start) >= date.fromisoformat(end) or not record["source"]:
+                    raise ValueError("评分模板补充证据的日期或来源无效")
+                intervals = self.template_fallbacks.setdefault(record["code"], [])
+                if any(start < item["end"] and item["start"] < end for item in intervals):
+                    raise ValueError(f"评分模板补充证据日期重叠 {record['code']}")
+                intervals.append(record)
         mapping_file = settings.get("historical_scoring_template")
         if mapping_file:
             records = json.loads((root / mapping_file).read_bytes())
@@ -37,7 +48,7 @@ class FinancialEvidence:
                     raise ValueError(f"历史行业模板记录重复 {key}")
                 self.mappings[key] = record
 
-    def industry(self, code, historic_code, industry):
+    def industry(self, code, historic_code, industry, day=None):
         if industry is not None:
             return industry, None
         template = legacy_industry_for_template.get(historic_code)
@@ -46,6 +57,10 @@ class FinancialEvidence:
         record = self.mappings.get((code, historic_code))
         if record:
             return record["scoring_template"], record
+        if day is not None:
+            for record in self.template_fallbacks.get(code, ()):
+                if record.get("historic_industry_code") == historic_code and record["start"] <= day < record["end"]:
+                    return record["scoring_template"], record
         return None, None
 
     def annual_roe(self, code, period, notice, report, source):
