@@ -145,7 +145,8 @@ def repair_industry_names(root, periods, codes):
             raise ValueError("行业代码表的适用区间或来源无效")
         names = period["names"]
         include_carry_in = period.get("include_carry_in", False)
-        for code in codes:
+        period_codes = codes.intersection(period["symbols"]) if "symbols" in period else codes
+        for code in period_codes:
             rows = sorted(document["history"].get(code, ()))
             if not rows:
                 continue

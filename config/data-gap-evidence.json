@@ -423,6 +423,121 @@
         "410301": "公用事业",
         "370201": "医药生物"
       }
+    },
+    {
+      "start": "2013-01-01",
+      "end": "2021-07-30",
+      "include_carry_in": true,
+      "source": "https://doc.mbalib.com/m/view/08b0d7e5b1787c3c1792bfc7b96e97cc.html",
+      "crosscheck_source": "https://vip.stock.finance.sina.com.cn/q/go.php/vReport_Show/kind/search/rptid/2128274/index.phtml",
+      "basis": "按历史代码的明确子行业使用现有评分模板，所列拆分或改名可与申万历次修订说明交叉核对。珠宝首饰按当期轻工制造归属。",
+      "names": {
+        "110202": "农林牧渔",
+        "110501": "农林牧渔",
+        "110601": "农林牧渔",
+        "110701": "农林牧渔",
+        "110801": "农林牧渔",
+        "220202": "基础化工",
+        "220301": "基础化工",
+        "220303": "基础化工",
+        "220401": "基础化工",
+        "220602": "基础化工",
+        "240201": "有色金属",
+        "240202": "有色金属",
+        "260106": "机械设备",
+        "260402": "电力设备",
+        "260403": "电力设备",
+        "260404": "电力设备",
+        "260501": "机械设备",
+        "270401": "电子",
+        "310305": "国防军工",
+        "320103": "通信",
+        "320201": "计算机",
+        "330105": "家用电器",
+        "350202": "纺织服饰",
+        "350204": "纺织服饰",
+        "350206": "纺织服饰",
+        "360101": "轻工制造",
+        "360201": "轻工制造",
+        "360304": "轻工制造",
+        "450101": "商贸零售",
+        "450102": "商贸零售",
+        "450103": "商贸零售",
+        "450201": "商贸零售",
+        "470101": "通信",
+        "470204": "传媒",
+        "470302": "计算机",
+        "470303": "计算机",
+        "470401": "传媒",
+        "470404": "传媒"
+      }
+    },
+    {
+      "start": "2014-02-21",
+      "end": "2021-07-30",
+      "include_carry_in": false,
+      "source": "https://wxweb.swsresearch.com/swsreport/2021_08/328340.pdf#page=4",
+      "crosscheck_source": "https://vip.stock.finance.sina.com.cn/q/go.php/vReport_Show/kind/search/rptid/2128274/index.phtml",
+      "basis": "按申万修订对照表的旧版一级归属，用现有模板名补齐 2014 版生效期间录入的缺失行业名称。",
+      "names": {
+        "220309": "基础化工",
+        "280102": "汽车",
+        "450401": "商贸零售",
+        "610302": "建筑材料",
+        "620403": "建筑装饰",
+        "630201": "电力设备",
+        "630401": "电力设备"
+      }
+    },
+    {
+      "start": "2013-01-01",
+      "end": "2021-07-30",
+      "include_carry_in": true,
+      "source": "https://wxweb.swsresearch.com/swsreport/2021_08/328340.pdf#page=4",
+      "basis": "旧版 220101 石油加工当时属于化工，沿用冻结历史样本对该代码已采用的基础化工模板。新版拆分日起使用个股的新版源记录。",
+      "names": {
+        "220101": "基础化工"
+      }
+    },
+    {
+      "start": "2014-12-09",
+      "end": "2021-07-30",
+      "include_carry_in": true,
+      "symbols": [
+        "601969"
+      ],
+      "source": "https://money.finance.sina.com.cn/corp/view/vISSUE_RaiseExplanationDetail.php?id=1558555&stockid=601969",
+      "crosscheck_source": "https://static.sse.com.cn/disclosure/bond/announcement/company/c/2694311141141126.pdf#page=5",
+      "basis": "招股书和债券披露确认海南矿业主营铁矿石采选。与新版申万工作簿一致选择钢铁模板，保留其旧版其他采掘代码。规则仅用于该发行人。",
+      "names": {
+        "210301": "钢铁"
+      }
+    },
+    {
+      "start": "2013-01-01",
+      "end": "2021-07-30",
+      "include_carry_in": true,
+      "source": "https://doc.mbalib.com/m/view/08b0d7e5b1787c3c1792bfc7b96e97cc.html",
+      "crosscheck_source": "https://wxweb.swsresearch.com/swsreport/2021_08/328340.pdf#page=4",
+      "basis": "旧版日用化学产品属于化工，使用本库同期的基础化工模板。新版采用证券工作簿实际变更。",
+      "names": {
+        "220304": "基础化工"
+      }
+    },
+    {
+      "start": "2021-07-30",
+      "end": "9999-12-31",
+      "include_carry_in": true,
+      "source": "https://www.swsresearch.com/swindex/pdf/SwClass2021/SwClassCode_2021.xls",
+      "crosscheck_source": "https://wxweb.swsresearch.com/swsreport/2021_08/328340.pdf#page=4",
+      "basis": "所列较早生效的证券行业代码仍列于新版字典，核对前后一级归属一致后恢复对应模板。",
+      "names": {
+        "220309": "基础化工",
+        "220602": "基础化工",
+        "350206": "纺织服饰",
+        "450401": "商贸零售",
+        "620403": "建筑装饰"
+      }
     }
   ]
 }

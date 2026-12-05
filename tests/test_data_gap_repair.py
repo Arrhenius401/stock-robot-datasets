@@ -58,3 +58,9 @@ def test_industry_name_stays_within_dictionary_version(tmp_path):
         ["2015-01-01", "2015-01-02", "720101", "传媒"],
     ]
     assert repair_industry_names(tmp_path, [continuity], {"000001"}) == {}
+    issuer_period = {**continuity, "start": "2013-02-01", "end": "2014-02-21",
+                     "symbols": ["000001"]}
+    assert repair_industry_names(tmp_path, [issuer_period], {"000001", "000002"}) == {"000001": 1}
+    assert json.loads(path.read_bytes())["history"]["000001"][1] == [
+        "2013-02-01", "2013-01-02", "420201", "交通运输",
+    ]
