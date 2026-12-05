@@ -144,6 +144,7 @@ def repair_industry_names(root, periods, codes):
         if date.fromisoformat(start) >= date.fromisoformat(end) or not period["source"]:
             raise ValueError("行业代码表的适用区间或来源无效")
         names = period["names"]
+        include_carry_in = period.get("include_carry_in", False)
         for code in codes:
             rows = sorted(document["history"].get(code, ()))
             if not rows:
@@ -151,11 +152,17 @@ def repair_industry_names(root, periods, codes):
             additions = []
             for index, row in enumerate(rows):
                 effective, updated, industry, name = row
-                if name is not None or not start <= effective < end or industry not in names:
+                next_day = rows[index + 1][0] if index + 1 < len(rows) else "9999-12-31"
+                if name is not None or effective >= end or next_day <= start or industry not in names:
                     continue
-                row[3] = names[industry]
+                if effective < start:
+                    if not include_carry_in:
+                        continue
+                    additions.append([start, updated, industry, names[industry]])
+                else:
+                    row[3] = names[industry]
                 repaired[code] += 1
-                if index + 1 == len(rows) or rows[index + 1][0] > end:
+                if next_day > end:
                     additions.append([end, updated, industry, None])
             if additions:
                 document["history"][code] = sorted([*rows, *additions])

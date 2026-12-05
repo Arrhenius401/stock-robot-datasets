@@ -49,3 +49,12 @@ def test_industry_name_stays_within_dictionary_version(tmp_path):
     ]
     assert history["000002"][0][3] == "原有分类"
     assert repair_industry_names(tmp_path, [period], {"000001", "000002"}) == {}
+    continuity = {**period, "include_carry_in": True}
+    assert repair_industry_names(tmp_path, [continuity], {"000001"}) == {"000001": 1}
+    history = json.loads(path.read_bytes())["history"]
+    assert history["000001"][:3] == [
+        ["2013-01-01", "2013-01-02", "420201", None],
+        ["2014-02-21", "2013-01-02", "420201", "交通运输"],
+        ["2015-01-01", "2015-01-02", "720101", "传媒"],
+    ]
+    assert repair_industry_names(tmp_path, [continuity], {"000001"}) == {}
