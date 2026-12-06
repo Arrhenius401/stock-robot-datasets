@@ -1,12 +1,10 @@
 """按发行人采集东方财富实施分红，保存与既有快照相同的字段。"""
 import json
-from concurrent.futures import ThreadPoolExecutor
 from datetime import date
-from threading import local
 
-from requests import RequestException, Session
+from requests import RequestException
 
-from collection_cache import SourceRequests, collection_lock, known_ranges, market_day, missing_ranges, publish
+from collection_cache import collection_runtime, collection_lock, known_ranges, market_day, missing_ranges, publish
 from settings import CODES, REFRESH, ROOT, SETTINGS
 
 OUT = ROOT / "dividends-by-issuer"
@@ -20,37 +18,35 @@ FIELDS = {
     "EQUITY_RECORD_DATE": "股权登记日", "EX_DIVIDEND_DATE": "除权除息日", "ASSIGN_PROGRESS": "方案进度",
     "NOTICE_DATE": "最新公告日期",
 }
-requests = SourceRequests(0.10)
-sessions = local()
+runtime = None
 
 
 def fetch_records(symbol):
-    if not hasattr(sessions, "session"):
-        sessions.session = Session()
+    if runtime is None:
+        raise RuntimeError("采集执行器尚未启动")
     rows = []
     page = 1
     while True:
         params = dict(reportName="RPT_SHAREBONUS_DET", columns="ALL", source="WEB", client="WEB",
                       filter=f'(SECURITY_CODE="{symbol}")', pageNumber=page, pageSize=500,
                       sortColumns="REPORT_DATE", sortTypes="-1")
-        with requests.request():
-            response = sessions.session.get(URL, params=params, timeout=12)
-            response.raise_for_status()
-            payload = response.json()
-            if page == 1 and payload.get("code") == 9201 and payload.get("message") == "返回数据为空":
-                return []
-            result = payload["result"]
-            if not result or not result["data"]:
-                raise ValueError("分红响应缺少数据")
-            for row in result["data"]:
-                if row["SECURITY_CODE"] != symbol:
-                    raise ValueError("分红响应证券代码不符")
-                rows.append({name: str(row[key])[:10] if key.endswith("_DATE") and row[key] else row[key]
-                             for key, name in FIELDS.items()})
-            if page >= int(result["pages"]):
-                if len(rows) != int(result["count"]):
-                    raise ValueError("分红分页总行数不符")
-                return sorted(rows, key=lambda row: row["报告期"])
+        response = runtime.get(URL, params=params, timeout=12)
+        response.raise_for_status()
+        payload = response.json()
+        if page == 1 and payload.get("code") == 9201 and payload.get("message") == "返回数据为空":
+            return []
+        result = payload["result"]
+        if not result or not result["data"]:
+            raise ValueError("分红响应缺少数据")
+        for row in result["data"]:
+            if row["SECURITY_CODE"] != symbol:
+                raise ValueError("分红响应证券代码不符")
+            rows.append({name: str(row[key])[:10] if key.endswith("_DATE") and row[key] else row[key]
+                         for key, name in FIELDS.items()})
+        if page >= int(result["pages"]):
+            if len(rows) != int(result["count"]):
+                raise ValueError("分红分页总行数不符")
+            return sorted(rows, key=lambda row: row["报告期"])
         page += 1
 
 
@@ -73,8 +69,8 @@ def fetch(symbol):
 
 if __name__ == "__main__":
     OUT.mkdir(exist_ok=True)
-    with collection_lock(ROOT, "eastmoney"), ThreadPoolExecutor(max_workers=5) as pool:
-        results = list(pool.map(fetch, sorted({s[3:] for s in CODES})))
-    print(json.dumps(dict(source="东财分红", failed_symbols=results.count(False), **requests.summary())))
+    with collection_lock(ROOT, "eastmoney"), collection_runtime(5) as runtime:
+        results = list(runtime.map_completed(fetch, sorted({s[3:] for s in CODES})))
+    print(json.dumps(dict(source="东财分红", failed_symbols=results.count(False), **runtime.summary())))
     if not all(results):
         raise SystemExit(1)

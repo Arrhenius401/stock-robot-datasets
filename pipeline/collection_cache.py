@@ -7,8 +7,6 @@ from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from threading import Lock
-from time import monotonic, sleep
 from zoneinfo import ZoneInfo
 
 DAY = timedelta(days=1)
@@ -95,34 +93,22 @@ def publish(path, data, intervals):
                              sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
 
 
-class SourceRequests:
-    """同一采集脚本中的线程共享请求间隔和实际并发统计。"""
+def _shared_execution():
+    """采集入口共用版本检查，基础构建导入本模块仍不加载主仓。"""
+    try:
+        from data import collection_runtime as shared
+    except ImportError as error:
+        raise RuntimeError("主仓缺少公共采集执行接口，请升级主仓或通过 --model-src 指定兼容源码目录") from error
+    if getattr(shared, "API_VERSION", None) != 1:
+        raise RuntimeError("公共采集执行接口版本不兼容，请升级数据仓或切换 --model-src")
+    return shared
 
-    def __init__(self, interval):
-        self.interval = interval
-        self.lock = Lock()
-        self.next_start = 0.0
-        self.active = self.peak = self.requests = self.failures = 0
 
-    @contextmanager
-    def request(self):
-        with self.lock:
-            wait = max(0, self.next_start - monotonic())
-            self.next_start = monotonic() + wait + self.interval
-        sleep(wait)
-        with self.lock:
-            self.active += 1
-            self.requests += 1
-            self.peak = max(self.peak, self.active)
-        try:
-            yield
-        except BaseException:
-            with self.lock:
-                self.failures += 1
-            raise
-        finally:
-            with self.lock:
-                self.active -= 1
+def __getattr__(name):
+    if name == "SourceRequests":
+        return _shared_execution().SourceRequests
+    raise AttributeError(name)
 
-    def summary(self):
-        return dict(requests=self.requests, peak=self.peak, failures=self.failures)
+
+def collection_runtime(workers):
+    return _shared_execution().CollectionRuntime(max_workers=workers, interval=.10)

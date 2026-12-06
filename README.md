@@ -29,7 +29,7 @@ ORDER BY p.code, p.day;
 
 如果要在同一份基础库上研究不同的信号阈值，可为 `score` 增加 `--score-config thresholds.json`。例如，文件内容可以是 `{"thresholds":{"attack":8,"watch":5}}`。评分目录里的 `score-config.json` 和 `model-source/` 保存这一次实际使用的配置及模型源码。基础配置可省略 `thresholds`。
 
-`--cpu-workers auto` 按当前进程可使用的逻辑 CPU 数设置预算，自动档最多使用 8 个进程。也可指定 `--cpu-workers 4` 设置上限。评分清单记录实际工作进程、批次及复用行数。行情采集复用 BaoStock 登录会话，财报和分红采集按数据源限制网络请求频率。
+`--cpu-workers auto` 按当前进程可使用的逻辑 CPU 数设置预算，自动档最多使用 8 个进程。也可指定 `--cpu-workers 4` 设置上限。评分清单记录实际工作进程、批次及复用行数。行情采集复用 BaoStock 登录会话，财报和分红采集按数据源限制网络请求频率。 采集命令现在复用主仓公共执行接口 v1；请使用包含该接口的主仓源码，或用 `--model-src` 指向兼容目录。离线评分仍可使用旧的冻结源码，CPU 探测、预算和进程池规则保持不变。
 
 在新的带评分库中，按选定的模型指纹关联观察日。下面用 SQLite 绑定参数 `:fingerprint` 选择 `interface-daily-models.json` 中的模型，旧实验可直接读取原有的 `training_samples`。
 

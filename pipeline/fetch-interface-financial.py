@@ -1,27 +1,24 @@
 """下载东方财富结构化财务指标，缓存逐股原始响应。"""
 import json
-from concurrent.futures import ThreadPoolExecutor
 from datetime import date
-from threading import local
 
-from requests import RequestException, Session
+from requests import RequestException
 
 from data.a_financial_sources import _EM_MAIN, _em_rows
 
-from collection_cache import DAY, SourceRequests, collection_lock, known_ranges, market_day, missing_ranges, publish
+from collection_cache import DAY, collection_runtime, collection_lock, known_ranges, market_day, missing_ranges, publish
 from settings import CODES, REFRESH, ROOT as root, SETTINGS
 output = root / "eastmoney-financial-snapshots"
 output.mkdir(exist_ok=True)
 
 
-sessions = local()
-requests = SourceRequests(0.10)
+runtime = None
 
 
 def fetch_range(symbol, start, end):
     market, code = symbol.split(".")
-    if not hasattr(sessions, "session"):
-        sessions.session = Session()
+    if runtime is None:
+        raise RuntimeError("采集执行器尚未启动")
     page = 1
     result = {}
     while True:
@@ -31,15 +28,14 @@ def fetch_range(symbol, start, end):
             "p": str(page), "ps": "100", "sr": "-1", "st": "REPORT_DATE",
             "source": "HSF10", "client": "PC",
         }
-        with requests.request():
-            response = sessions.session.get(_EM_MAIN, params=params, timeout=10)
-            response.raise_for_status()
-            payload = response.json()
-            if page == 1 and payload.get("code") == 9201 and payload.get("message") == "返回数据为空":
-                return result
-            if payload.get("success") is False:
-                raise ValueError("东财财报请求失败")
-            responses = payload["result"]["data"]
+        response = runtime.get(_EM_MAIN, params=params, timeout=10)
+        response.raise_for_status()
+        payload = response.json()
+        if page == 1 and payload.get("code") == 9201 and payload.get("message") == "返回数据为空":
+            return result
+        if payload.get("success") is False:
+            raise ValueError("东财财报请求失败")
+        responses = payload["result"]["data"]
         cny = [row for row in responses if row.get("CURRENCY") == "CNY"]
         checked = {**payload, "result": {**payload["result"], "data": cny}}
         rows = _em_rows(checked, code, main=True)
@@ -99,13 +95,13 @@ def fetch(symbol):
 
 if __name__ == "__main__":
     symbols = sorted(set(CODES))
-    with collection_lock(root, "eastmoney"), ThreadPoolExecutor(max_workers=8) as pool:
+    with collection_lock(root, "eastmoney"), collection_runtime(8) as runtime:
         failures = 0
-        for result in pool.map(fetch, symbols):
+        for result in runtime.map_completed(fetch, symbols):
             if result is None:
                 continue
             failures += len(result) == 3
             print(*result, flush=True)
-    print(json.dumps(dict(source="东财财报", failed_symbols=failures, **requests.summary())))
+    print(json.dumps(dict(source="东财财报", failed_symbols=failures, **runtime.summary())))
     if failures:
         raise SystemExit(1)
