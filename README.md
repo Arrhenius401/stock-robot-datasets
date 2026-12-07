@@ -2,14 +2,18 @@
 
 给程序一份股票名单和一段历史日期，它会生成一个 SQLite 数据库。每条训练样本回答一个问题：用某天收盘时的行情、估值和评分作判断，这只股票随后 20、40、60、120 或 250 个交易日的价格涨了多少？
 
+## 运行环境
+
+在本仓库根目录运行下文的命令。只从已有快照构建基础库时，使用 Python 3.11 及以上即可。采集或评分时，使用已安装 Stock Robot 和相关依赖的环境，并把 `--model-src` 指向兼容主仓的 `src/`。主仓中的开发环境及安装步骤见[开发与维护](https://github.com/Arrhenius401/stock_robot/blob/main/docs/开发与维护.md)。
+
+下文的 `python` 指所选环境中的解释器。激活环境后可以原样运行，也可以把 `python` 换成解释器的完整路径。Windows 的项目虚拟环境通常使用 `.venv/Scripts/python.exe`，Linux 使用 `.venv/bin/python`。`../stock_robot/src` 是两仓并排时的示例路径，可以换成你的实际路径。
 
 ## 先建基础库，按实验选择评分
 
 在仓库根目录用已有的本地数据运行以下命令。基础构建依赖原始数据快照，使用 Python 标准库；默认沪深 300 五期限配置，也支持下文的自选名单和日期参数。
 
-```powershell
-$datasetPython = '../stock_robot/.venv/Scripts/python.exe'
-& $datasetPython dataset.py base --cache local/cache --output local/base-builds
+```text
+python dataset.py base --cache local/cache --output local/base-builds
 ```
 
 打开终端打印的构建目录中的 `base.sqlite`。以下查询直接从行情样本读取 20 日收益标签，开发样本的标签结束日已经按构建配置排除跨入留出期的情况。
@@ -23,8 +27,8 @@ ORDER BY p.code, p.day;
 
 需要规则评分时，将下例中的目录换成上一步打印的路径。`score` 验证基础库及快照清单，创建独立的带评分数据库。可用 `--reuse-scores-from` 指定同类旧库以按输入指纹复用。构建清单记录实际工作进程数。
 
-```powershell
-& $datasetPython dataset.py score --base local/base-builds/你的构建目录 --model-src ../stock_robot/src --cpu-workers auto
+```text
+python dataset.py score --base "local/base-builds/你的构建目录" --model-src "../stock_robot/src" --cpu-workers auto
 ```
 
 如果要在同一份基础库上研究不同的信号阈值，可为 `score` 增加 `--score-config thresholds.json`。例如，文件内容可以是 `{"thresholds":{"attack":8,"watch":5}}`。评分目录里的 `score-config.json` 和 `model-source/` 保存这一次实际使用的配置及模型源码。基础配置可省略 `thresholds`。
@@ -42,7 +46,7 @@ ORDER BY p.code, p.day;
 
 ## 用自己的股票名单生成训练库
 
-在本仓库根目录打开 PowerShell。下面假设 Stock Robot 主仓位于相邻的 `stock_robot` 目录，且已装好 Python 环境。准备好有权使用的基础数据，放在 `local/cache/`，其中包括证券基本资料、历史行业和评分所需资料。首次构建真实训练库需要这些输入。
+准备有权使用的证券基本资料、历史行业和评分所需资料，放在 `local/cache/`。首次构建真实训练库需要这些输入。
 
 新建 UTF-8 文本文件 `symbols.txt`，每行写一个六位代码，保留开头的零。例如：
 
@@ -53,10 +57,8 @@ ORDER BY p.code, p.day;
 
 下面的命令取 2019 至 2024 年的观察日，将 2024 年留作验证。重复代码只计算一次，上市前的日期会跳过。目前支持沪深 A 股。
 
-```powershell
-$datasetPython = '../stock_robot/.venv/Scripts/python.exe'
-$modelSrc = '../stock_robot/src'
-& $datasetPython dataset.py build --symbols symbols.txt --start 2019-01-01 --end 2024-12-31 --holdout-start 2024-01-01 --model-src $modelSrc
+```text
+python dataset.py build --symbols symbols.txt --start 2019-01-01 --end 2024-12-31 --holdout-start 2024-01-01 --model-src "../stock_robot/src"
 ```
 
 省略 `--holdout-start` 时，所有日期都用于开发。程序会复用本地资料并尝试补采缺项。只使用已有资料时，加上 `--offline`。每次构建会在 `local/builds/` 下创建独立目录，终端会打印实际路径。
@@ -100,10 +102,10 @@ ORDER BY code, day;
 
 ## 用指数选股票
 
-要找到某段时间内曾进入一个指数的股票，在前面的 PowerShell 环境中运行：
+要找到某段时间内曾进入一个指数的股票，用前面选定的 Python 环境运行：
 
-```powershell
-& $datasetPython index_pool.py --index 399006 --start 2024-01-01 --end 2024-12-31
+```text
+python index_pool.py --index 399006 --start 2024-01-01 --end 2024-12-31
 ```
 
 每次运行都在 `local/index-pools/` 下新建目录。把其中的 `symbols.txt` 传给训练命令的 `--symbols`，得到的是整个历史区间的**固定股票池**。若研究某一天的实际成分，应查看 `membership.csv` 中每只股票的起止日期。调出日当天已离开指数，空结束日期表示截至资料覆盖的最后一天仍在池内。
@@ -128,12 +130,12 @@ ORDER BY code, day;
 
 把导出的**目录**传给数据集命令，并提供起止日期一致的构建配置。可以从 `config/hs300-five-windows.json` 复制配置，按研究区间调整观察日、行情起止和留出日。目录内的成分 CSV 与来源清单会一起写入构建快照。
 
-```powershell
-& $datasetPython dataset.py collect --config 指数构建.json --index-pool 导出的指数目录
-& $datasetPython dataset.py base --config 指数构建.json --index-pool 导出的指数目录
+```text
+python dataset.py collect --config 指数构建.json --index-pool "导出的指数目录" --model-src "../stock_robot/src"
+python dataset.py base --config 指数构建.json --index-pool "导出的指数目录"
 ```
 
-`base` 的发布指针给出 SQLite 路径。需要规则分数时，再对该基础库执行 `dataset.py score --base 基础构建目录 --cpu-workers auto`。成分缺档或独立名单冲突会在导出或基础库验收时报出日期。BaoStock 采集失败时会列出未完成的证券和日期区间，修复连接后可重跑原命令。
+`base` 的发布指针给出 SQLite 路径。需要规则分数时，再对该基础库执行 `python dataset.py score --base "基础构建目录" --model-src "../stock_robot/src" --cpu-workers auto`。成分缺档或独立名单冲突会在导出或基础库验收时报出日期。BaoStock 采集失败时会列出未完成的证券和日期区间，修复连接后可重跑原命令。
 
 构建时加上 `--repair-evidence config/data-gap-evidence.json`，可应用已核验的分红和历史市净率修复。同一份证据可以用于不同股票池，构建只处理当前股票池内的证券。原始缓存保留原始记录，构建目录中的 `data-gap-repair-audit.json` 记录本次应用的证据和计算结果。用构建快照重跑时，入口会读取其中保存的 `data-gap-evidence.json`。
 
@@ -143,8 +145,8 @@ ORDER BY code, day;
 
 准备与配置匹配的 `local/cache/csi300_membership_intervals.csv` 和相应基础资料后，运行下面的命令。v4 配置覆盖 2018 至 2025 年，在 `daily_model_eligibility` 中提供 `return_20`、`return_40` 和 `return_60`。旧库中的 `excess_` 列是相对指数的超额收益，如需个股收益可用下列配置重建。
 
-```powershell
-& $datasetPython dataset.py build --config config/hs300-v4.json --model-src $modelSrc
+```text
+python dataset.py build --config config/hs300-v4.json --model-src "../stock_robot/src"
 ```
 
 如需 120 日和 250 日标签，改用 `config/hs300-five-windows.json`，再从 `training_samples` 按 `horizon` 读取。
@@ -153,9 +155,8 @@ ORDER BY code, day;
 
 保留完整构建目录和当时使用的 Stock Robot 评分源码。`snapshot/` 保存了该次固定股票池构建所用的输入和配置。将下面的路径换成终端打印的目录：
 
-```powershell
-$build = 'local/builds/你的构建目录'
-& $datasetPython dataset.py reproduce --config "$build/snapshot/fixed-config.json" --cache "$build/snapshot" --baseline "$build/training.sqlite" --model-src $modelSrc
+```text
+python dataset.py reproduce --config "local/builds/你的构建目录/snapshot/fixed-config.json" --cache "local/builds/你的构建目录/snapshot" --baseline "local/builds/你的构建目录/training.sqlite" --model-src "../stock_robot/src"
 ```
 
 程序另建数据库，逐行与原库比较。打开新构建的 `manifest.json`，检查 `comparison` 下各项的 `differences`。全部为 0 表示所比较的记录一致。

@@ -1,4 +1,5 @@
 /local/
+/docs/development/
 __pycache__/
 
 /.vscode/
