@@ -2,6 +2,17 @@
 
 给程序一份股票名单和一段历史日期，它会生成一个 SQLite 数据库。每条训练样本回答一个问题：用某天收盘时的行情、估值和评分作判断，这只股票随后 20、40、60、120 或 250 个交易日的价格涨了多少？
 
+## 已登记的数据集
+
+<!-- datasets:start -->
+
+- [沪深 300（000300）](<docs/datasets/hs300.md>)
+- [红利低波（H30269）](<docs/datasets/h30269.md>)
+
+<!-- datasets:end -->
+
+更新本地快照目录后，在仓库根目录运行 `python dataset.py docs --catalog local/datasets/catalog.json`。程序从 SQLite 读取实际覆盖和样本数，并更新上面的入口与各数据集介绍。
+
 ## 运行环境
 
 在本仓库根目录运行下文的命令。只从已有快照构建基础库时，使用 Python 3.11 及以上即可。采集或评分时，使用已安装 Stock Robot 和相关依赖的环境，并把 `--model-src` 指向兼容主仓的 `src/`。主仓中的开发环境及安装步骤见[开发与维护](https://github.com/Arrhenius401/stock_robot/blob/main/docs/开发与维护.md)。
@@ -16,12 +27,12 @@
 python dataset.py base --cache local/cache --output local/base-builds
 ```
 
-打开终端打印的构建目录中的 `base.sqlite`。以下查询直接从行情样本读取 20 日收益标签，开发样本的标签结束日已经按构建配置排除跨入留出期的情况。
+打开终端打印的构建目录中的 `base.sqlite`。以下查询从行情样本读取所有可用的 20 日收益标签。
 
 ```sql
 SELECT p.code, p.day, p.signal_close, f.volume, p.end_day, p.stock_return
 FROM price_samples p JOIN observation_facts f USING (code, day)
-WHERE p.horizon = 20 AND p.split = 'development'
+WHERE p.horizon = 20
 ORDER BY p.code, p.day;
 ```
 
@@ -55,13 +66,13 @@ ORDER BY p.code, p.day;
 600926
 ```
 
-下面的命令取 2019 至 2024 年的观察日，将 2024 年留作验证。重复代码只计算一次，上市前的日期会跳过。目前支持沪深 A 股。
+下面的命令取 2019 至 2024 年的观察日。重复代码只计算一次，上市前的日期会跳过。目前支持沪深 A 股。
 
 ```text
-python dataset.py build --symbols symbols.txt --start 2019-01-01 --end 2024-12-31 --holdout-start 2024-01-01 --model-src "../stock_robot/src"
+python dataset.py build --symbols symbols.txt --start 2019-01-01 --end 2024-12-31 --model-src "../stock_robot/src"
 ```
 
-省略 `--holdout-start` 时，所有日期都用于开发。程序会复用本地资料并尝试补采缺项。只使用已有资料时，加上 `--offline`。每次构建会在 `local/builds/` 下创建独立目录，终端会打印实际路径。
+程序会复用本地资料并尝试补采缺项。只使用已有资料时，加上 `--offline`。每次构建会在 `local/builds/` 下创建独立目录，终端会打印实际路径。
 
 ## 打开数据库，取出模型要学的样本
 
@@ -75,18 +86,19 @@ python dataset.py build --symbols symbols.txt --start 2019-01-01 --end 2024-12-3
 | `final`、`signal` | 综合评分和当天的信号。 |
 | `horizon`、`end_day` | 预测的交易日数、标签使用的最后一个交易日。 |
 | `stock_return` | 个股自身的价格收益率。0.10 表示上涨 10%。 |
-| `split` | `development` 是开发集，`holdout` 是按日期留出的验证集。 |
 
 例如，观察日之后第一个交易日以 10 元开盘，第 20 个交易日以 11 元收盘，20 日标签就是 `11 / 10 - 1 = 0.10`。计算使用个股不复权价格，未计入现金分红和送转股份。沪深 300 行情用于确定交易日期。
 
-要训练 120 日模型，可以先取三项评分作为输入，以最后一列作为标签：
+开始训练时选择预测期限和留出分界日。例如选择 120 个交易日和 `2025-01-01`，可用下列查询读取训练样本。用三项评分作为模型输入，用 `stock_return` 作为预测目标。
 
 ```sql
 SELECT code, day, financial, technical, valuation, stock_return
 FROM training_samples
-WHERE horizon = 120 AND split = 'development'
+WHERE horizon = 120 AND end_day < '2025-01-01'
 ORDER BY code, day;
 ```
+
+验证同一个模型时仍选择 120 个交易日，按 `day >= '2025-01-01'` 取留出样本，再用 `stock_return` 评价预测结果。分界日前观察、分界日当天或之后才结束的标签会跨过分界，因此本次实验的两个集合都跳过这些行。新构建的 `training_samples` 保留这些可用样本，换分界日时可重新使用。旧快照的冻结视图包含当时的筛选口径，读取旧库时可使用 Stock Robot 的 `backtest.daily_dataset` 取数入口。
 
 财报特征采用东方财富提供的数值，从披露后的下一个交易日起使用。供应商后续修订可能反映在返回值中。接口更新时间用于审计。
 
@@ -95,7 +107,6 @@ ORDER BY code, day;
 某只股票完全没有记录时，先看构建目录的 `manifest.json`，其中的 `settings.rejected` 列出未被接受的代码。股票已被接受时，在 `training_candidates` 里按 `code`、`day` 和 `horizon` 查 `status`。
 
 - 停牌或缺少期末价格时，相应期限的收益可能无法计算。已有 20 日行情时，即使缺少 250 日行情，仍可保留符合条件的短期样本。
-- 训练样本的收益计算跨入验证期时，该期限的样本会被排除，避免提前用到验证期资料。
 - 评分资料不全时，可在候选记录中查看原因。历史行业资料的缺口也会写入构建清单。
 
 `--end` 指定最后一个观察日。为了计算这个观察日对应的标签，程序还需要之后相应期限的行情。
@@ -128,7 +139,7 @@ python index_pool.py --index 399006 --start 2024-01-01 --end 2024-12-31
 
 默认沿用指数档案和公开来源。也可加 `--membership-file 成分.csv` 导入现有文件。CSV 包含 `code,start_date,end_date` 三列，调出日不属于该股票的成分区间，仍在池内的记录留空结束日。只有在需要逐股补录时才传入 `--sina-universe 股票.txt`，清单每行一个沪深 A 股代码。新浪使用最多 4 个请求线程，已缓存的证券可用 `--offline` 重放。导出时默认读取缓存中的沪深 300 日线作为交易日历，也可加 `--calendar 基准日线.json` 指定日历。导出日历须覆盖请求区间的两端，建库会将基准行情的交易日与导出清单逐日比对。
 
-把导出的**目录**传给数据集命令，并提供起止日期一致的构建配置。可以从 `config/hs300-five-windows.json` 复制配置，按研究区间调整观察日、行情起止和留出日。目录内的成分 CSV 与来源清单会一起写入构建快照。
+把导出的**目录**传给数据集命令，并提供起止日期一致的构建配置。可以从 `config/hs300-five-windows.json` 复制配置，按研究区间调整观察日和行情起止。目录内的成分 CSV 与来源清单会一起写入构建快照。
 
 ```text
 python dataset.py collect --config 指数构建.json --index-pool "导出的指数目录" --model-src "../stock_robot/src"

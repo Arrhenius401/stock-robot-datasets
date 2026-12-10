@@ -1,7 +1,6 @@
 {
   "start": "2018-01-01",
   "end": "2025-12-31",
-  "holdout_start": "2025-01-01",
   "quote_start": "2017-01-01",
   "quote_end": "2026-04-30",
   "financial_start": "2016-01-01",

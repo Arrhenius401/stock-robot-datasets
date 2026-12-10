@@ -28,7 +28,7 @@ def main():
     if not indices:
         raise ValueError("观察区间没有已知交易日")
     fixed = SETTINGS.get("fixed_pool", False)
-    if not (fixed or SETTINGS.get("per_window_training")) and indices[-1] + max(HORIZONS) >= len(calendar):
+    if HOLDOUT_START and not (fixed or SETTINGS.get("per_window_training")) and indices[-1] + max(HORIZONS) >= len(calendar):
         raise ValueError("历史指数配置缺少完整的标签日历")
     intervals = defaultdict(list)
     with (ROOT / "csi300_membership_intervals.csv").open(encoding="utf-8-sig") as source:
@@ -44,7 +44,7 @@ def main():
         db.executescript(f"""
         DROP TABLE IF EXISTS daily_samples;
         CREATE TABLE daily_samples(
-          code TEXT, day TEXT, can_open_position INTEGER, split TEXT,
+          code TEXT, day TEXT, can_open_position INTEGER, {"split TEXT," if HOLDOUT_START else ""}
           signal_close REAL, next_open_date TEXT, next_open REAL,
           pe_ttm REAL, pb_mrq REAL,
           {", ".join(f"end_{h} TEXT, return_{h} REAL" for h in HORIZONS)},
@@ -76,15 +76,16 @@ def main():
                 pe = float(today["peTTM"]) if today and today.get("peTTM") else None
                 pb = float(today["pbMRQ"]) if today and today.get("pbMRQ") else None
                 close = price(today, "close")
-                samples.append((code,day,int(member),"holdout" if day>=HOLDOUT_START else "development",
-                                close,start,stock_open,pe,pb,*labels))
+                group = ("holdout" if day >= HOLDOUT_START else "development",) if HOLDOUT_START else ()
+                samples.append((code, day, int(member), *group, close, start, stock_open, pe, pb, *labels))
                 if member:
                     summary = counters[day[:4]]
                     summary["candidate_rows"] += 1
                     summary["signal_close"] += close is not None
                     summary["label_middle"] += labels[3] is not None
-                    summary["label_middle_development_eligible"] += day<HOLDOUT_START and labels[3] is not None and labels[2]<HOLDOUT_START
-            marks = ", ".join("?" for _ in range(9 + 2 * len(HORIZONS)))
+                    if HOLDOUT_START:
+                        summary["label_middle_development_eligible"] += day < HOLDOUT_START and labels[3] is not None and labels[2] < HOLDOUT_START
+            marks = ", ".join("?" for _ in range(8 + bool(HOLDOUT_START) + 2 * len(HORIZONS)))
             db.executemany(f"INSERT INTO daily_samples VALUES({marks})", samples)
         composition = dict(db.execute("SELECT day,SUM(can_open_position) FROM daily_samples GROUP BY day"))
         if not fixed:

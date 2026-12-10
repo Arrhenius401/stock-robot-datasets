@@ -7,7 +7,7 @@ MODEL_SRC = Path(os.environ["DATASET_MODEL_SRC"])
 SETTINGS = json.loads(Path(os.environ["DATASET_CONFIG"]).read_bytes())
 HORIZONS = tuple(SETTINGS["horizons"])
 BENCHMARK = SETTINGS["benchmark"]
-HOLDOUT_START = SETTINGS["holdout_start"]
+HOLDOUT_START = SETTINGS.get("holdout_start")
 
 REFRESH = os.environ.get("DATASET_REFRESH") == "1"
 

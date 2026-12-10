@@ -24,7 +24,9 @@ from pathlib import Path
 
 from pipeline.fixed_pool import fixed_settings, prepare_pool, supplement_industry
 from pipeline.data_gap_repair import repair_industry_history, repair_industry_names, repair_snapshot
+from pipeline.dataset_docs import generate_docs
 from pipeline.membership import read_membership
+from pipeline.price_samples import create_price_views
 
 ROOT = Path(__file__).resolve().parent
 LOCAL = ROOT / "local"
@@ -278,7 +280,8 @@ def copy_verified_inputs(base, work, inputs):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["base", "score", "build", "reproduce", "compare", "collect", "collect-membership"])
+    parser.add_argument("action", choices=["base", "score", "build", "reproduce", "compare", "collect", "collect-membership", "docs"])
+    parser.add_argument("--catalog", type=Path, help="docs 使用的快照目录 JSON")
     parser.add_argument("--base", type=Path, help="score 使用的基础构建目录")
     parser.add_argument("--score-config", type=Path, help="score 使用的规则设置 JSON，可覆盖 thresholds")
     parser.add_argument("--config", type=Path)
@@ -286,7 +289,7 @@ def main():
     parser.add_argument("--symbols", type=Path, help="每行一个六位 A 股代码")
     parser.add_argument("--start")
     parser.add_argument("--end")
-    parser.add_argument("--holdout-start")
+    parser.add_argument("--holdout-start", help="仅用于复现旧版带固定分组的构建")
     parser.add_argument("--offline", action="store_true", help="仅使用现有缓存构建固定股票池")
     parser.add_argument("--cache", type=Path, default=LOCAL / "cache")
     parser.add_argument("--repair-evidence", type=Path,
@@ -302,6 +305,15 @@ def main():
     parser.add_argument("--refresh", action="store_true", help="重新拉取现有行情、财务和分红缓存")
     parser.add_argument("--output", type=Path, default=LOCAL / "builds")
     args = parser.parse_args()
+    if args.action == "docs":
+        try:
+            count = generate_docs(args.catalog or LOCAL / "datasets/catalog.json", ROOT)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        print(f"已核对并生成 {count} 份数据集文档")
+        return 0
+    if args.catalog:
+        parser.error("--catalog 仅适用于 docs")
     if args.cpu_workers not in (None, "auto") and not (args.cpu_workers.isascii() and args.cpu_workers.isdecimal() and int(args.cpu_workers) >= 1):
         parser.error("--cpu-workers 需要 auto 或正整数")
     if (args.action == "score") != bool(args.base):
@@ -320,6 +332,8 @@ def main():
             parser.error("--base 需要基础库构建目录")
     if args.symbols and (not args.start or not args.end or args.action not in ("base", "build", "reproduce")):
         parser.error("--symbols 需要 build 或 reproduce 和固定 --start、--end")
+    if args.holdout_start and args.action != "reproduce":
+        parser.error("请在训练时指定分界日，--holdout-start 仅用于复现旧构建")
     if not args.symbols and any((args.start, args.end, args.holdout_start, args.offline)):
         parser.error("自选区间选项需要 --symbols")
     if args.symbols and args.config:
@@ -347,11 +361,18 @@ def main():
         settings["index_membership"] = info["index"]
         settings["reference_hs300"] = settings.get("reference_hs300", False) and info["index"] == "000300.XSHG"
     if args.symbols:
-        fixed_settings(settings, args.start, args.end, args.holdout_start)
+        fixed_settings(settings, args.start, args.end)
+        if args.action == "reproduce" and args.holdout_start:
+            settings["holdout_start"] = args.holdout_start
+    if args.action not in ("reproduce", "score"):
+        settings.pop("holdout_start", None)
     if args.action == "base":
         settings["horizons"] = [20, 40, 60, 120, 250]
         settings["per_window_training"] = True
-    for key in ("start", "end", "holdout_start", "quote_start", "quote_end", "financial_start"):
+    date_keys = ["start", "end", "quote_start", "quote_end", "financial_start"]
+    if "holdout_start" in settings:
+        date_keys.append("holdout_start")
+    for key in date_keys:
         if date.fromisoformat(settings[key]).isoformat() != settings[key]:
             raise ValueError(f"日期需使用 YYYY-MM-DD 格式 {key}")
     horizons = settings["horizons"]
@@ -412,6 +433,7 @@ def main():
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="build-", dir=output))
+    snapshot = work / "snapshot"
     print(work, flush=True)
     elapsed = {}
     staged = {}
@@ -426,6 +448,7 @@ def main():
         env["DATASET_CONFIG"] = str(work / "base-config.json")
         if settings != json.loads((work / "base-config.json").read_bytes()):
             raise ValueError("基础构建配置已改变")
+        legacy_base = settings.pop("holdout_start", None) is not None
         if args.score_config:
             overrides = json.loads(args.score_config.read_bytes())
             if not isinstance(overrides, dict) or set(overrides) != {"thresholds"}:
@@ -443,8 +466,14 @@ def main():
         shutil.copy2(args.base / "base.sqlite", work / DB_NAME)
         if fingerprint(work / DB_NAME) != base_manifest["database_sha256"]:
             raise ValueError("基础数据库已改变")
+        if legacy_base:
+            with closing(sqlite3.connect(work / DB_NAME)) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("DROP VIEW price_samples")
+                db.execute("DROP VIEW price_candidates")
+                db.execute("ALTER TABLE daily_samples DROP COLUMN split")
+                create_price_views(db, horizons)
     elif args.symbols:
-        snapshot = work / "snapshot"
         snapshot.mkdir()
         codes = prepare_pool(cache, snapshot, args.symbols, settings)
         events = cache / "corporate-actions.json"
@@ -517,6 +546,10 @@ def main():
         write_json(work / "manifest.json", manifest)
         write_json(output / (work.name + ".json"), {"database": str(database), "manifest": str(work / "manifest.json")})
         return 0
+    if not (args.base or args.symbols or pool_input):
+        effective_config = work / "build-config.json"
+        write_json(effective_config, settings)
+        env["DATASET_CONFIG"] = str(effective_config)
     started = perf_counter()
     input_hashes = inputs if args.base else folder_manifest(work)
     if args.base:
@@ -552,16 +585,21 @@ def main():
     with closing(read_db(database)) as db:
         if db.execute("PRAGMA quick_check").fetchone() != ("ok",):
             raise ValueError("SQLite 完整性检查失败")
-        eligible = dict(db.execute("""
-            SELECT split, count(*) FROM daily_model_eligibility
-            WHERE model_status='eligible' GROUP BY split
-        """))
+        if settings.get("holdout_start"):
+            eligible = dict(db.execute("""
+                SELECT split, count(*) FROM daily_model_eligibility
+                WHERE model_status='eligible' GROUP BY split
+            """))
+        else:
+            eligible = dict(db.execute("SELECT horizon,count(*) FROM training_samples GROUP BY horizon"))
     manifest = {"settings": settings, "eligible": eligible, "database_sha256": fingerprint(database),
                 "python": sys.version, "model_src": str(model),
                 "model_revision": model_revision,
                 "dependencies": {name: metadata.version(name) for name in
                                  ("akshare", "numpy", "pandas", "pydantic", "PyYAML")},
                 "source_manifest_sha256": fingerprint(work / "sources.json")}
+    if not settings.get("holdout_start"):
+        manifest["training_rows_by_horizon"] = manifest.pop("eligible")
     if settings.get("fixed_pool"):
         with closing(read_db(database)) as db:
             manifest["coverage"] = [dict(code=code, horizon=h, reason=status, rows=n)

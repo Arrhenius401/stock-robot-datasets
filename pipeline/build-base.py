@@ -11,7 +11,8 @@ from corporate_actions import build_corporate_actions
 from dividend_facts import dividend_events, trailing_yield
 from financial_periods import disclosed_periods
 from membership import audit_frozen_membership
-from settings import HOLDOUT_START, HORIZONS, ROOT, SETTINGS
+from price_samples import create_price_views
+from settings import HORIZONS, ROOT, SETTINGS
 
 
 def load_json(path, default):
@@ -91,8 +92,8 @@ def audit_base(db):
     coverage = []
     for horizon, status, count, invalid in db.execute("""SELECT horizon,status,count(*),
         sum(status='eligible' AND (stock_return IS NULL OR end_day IS NULL OR end_day<=day
-            OR signal_close IS NULL OR (split='development' AND end_day>=?)))
-        FROM price_candidates GROUP BY horizon,status""", (HOLDOUT_START,)):
+            OR signal_close IS NULL))
+        FROM price_candidates GROUP BY horizon,status"""):
         if invalid:
             raise ValueError(f"{horizon} 日可用价格标签有 {invalid} 条时点或行情异常")
         coverage.append(dict(horizon=horizon,status=status,rows=count))
@@ -112,17 +113,7 @@ def main():
         """)
         build_facts(db)
         build_corporate_actions(db, ROOT / "corporate-actions.json")
-        queries = []
-        for h in HORIZONS:
-            queries.append(f"""SELECT code,day,split,{h} AS horizon,end_{h} AS end_day,
-                return_{h} AS stock_return,signal_close,pe_ttm,pb_mrq,
-                CASE WHEN signal_close IS NULL THEN 'signal_close_unavailable'
-                     WHEN next_open IS NULL THEN 'next_open_unavailable'
-                     WHEN return_{h} IS NULL THEN 'window_close_unavailable'
-                     WHEN split='development' AND end_{h}>='{HOLDOUT_START}' THEN 'overlaps_holdout'
-                     ELSE 'eligible' END AS status FROM daily_samples WHERE can_open_position""")
-        db.execute("CREATE VIEW price_candidates AS " + " UNION ALL ".join(queries))
-        db.execute("CREATE VIEW price_samples AS SELECT * FROM price_candidates WHERE status='eligible'")
+        create_price_views(db, HORIZONS)
         coverage = audit_base(db)
     (ROOT / "base-audit.json").write_text(json.dumps(coverage, indent=2), encoding="utf8")
 

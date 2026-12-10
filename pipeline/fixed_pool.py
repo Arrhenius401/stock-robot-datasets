@@ -64,13 +64,12 @@ def prepare_pool(cache, work, filename, settings):
     return [selected[k]["code"] for k in sorted(selected)]
 
 
-def fixed_settings(settings, start, end, holdout):
+def fixed_settings(settings, start, end):
     first, last = date.fromisoformat(start), date.fromisoformat(end)
     if first > last:
         raise ValueError("开始日期晚于结束日期")
     settings.update(fixed_pool=True, reference_hs300=False, start=start, end=end,
                     membership="csi300_membership_intervals.csv", horizons=[20, 40, 60, 120, 250],
-                    holdout_start=holdout or "9999-12-31",
                     quote_start=(first - timedelta(days=370)).isoformat(),
                     quote_end=(last + timedelta(days=400)).isoformat(),
                     financial_start=(first - timedelta(days=1100)).isoformat())

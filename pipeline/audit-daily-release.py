@@ -8,6 +8,11 @@ from settings import HOLDOUT_START, HORIZONS, SETTINGS
 
 missing_labels = " OR ".join(f"s.return_{h} IS NULL" for h in HORIZONS)
 latest_endpoint = f"end_{HORIZONS[-1]}"
+split_column = "split," if HOLDOUT_START else ""
+holdout_check = (
+    f"WHEN split='development' AND {latest_endpoint} >= '{HOLDOUT_START}' THEN 'overlaps_holdout'"
+    if HOLDOUT_START else ""
+)
 interface_mode = True
 use_interface_values = SETTINGS.get("financial_version_policy") == "interface_disclosed"
 show_timing = use_interface_values or bool(SETTINGS.get("negative_valuation_proofs"))
@@ -25,7 +30,7 @@ with sqlite3.connect(DB) as db:
     LEFT JOIN daily_financial_catalog c USING(code,day);
     DROP VIEW IF EXISTS daily_fixed_window_eligibility;
     CREATE VIEW daily_fixed_window_eligibility AS
-    SELECT code,day,split,can_open_position,
+    SELECT code,day,{split_column}can_open_position,
            CASE WHEN next_open IS NULL THEN 'next_open_unavailable'
                 WHEN missing_labels THEN 'window_close_unavailable'
                 ELSE 'complete' END AS label_status
@@ -37,8 +42,7 @@ with sqlite3.connect(DB) as db:
               WHEN NOT can_open_position THEN 'outside_pool'
               WHEN missing_labels THEN 'missing_label'
               WHEN signal_close IS NULL THEN 'signal_close_unavailable'
-              WHEN split = 'development' AND {latest_endpoint}  >= '{HOLDOUT_START}'
-                   THEN 'overlaps_holdout'
+              {holdout_check}
               WHEN missing_scores OR final IS NULL OR signal IS NULL THEN 'missing_score'
               WHEN y.dividend_yield IS NULL THEN 'missing_dividend_yield'
               ELSE 'eligible'
@@ -64,10 +68,10 @@ with sqlite3.connect(DB) as db:
         GROUP BY s.id;
     """)
     if show_timing:
-        db.executescript("""
+        db.executescript(f"""
             DROP VIEW IF EXISTS daily_point_in_time_eligibility;
             CREATE VIEW daily_point_in_time_eligibility AS
-            SELECT m.code, m.day, m.split,
+            SELECT m.code, m.day, {"m.split," if HOLDOUT_START else ""}
                    CASE
                      WHEN m.model_status <> 'eligible' THEN m.model_status
                      WHEN f.snapshot_id IS NULL THEN 'financial_version_unavailable'
@@ -80,18 +84,24 @@ with sqlite3.connect(DB) as db:
             LEFT JOIN financial_snapshot_timing t ON t.snapshot_id=f.snapshot_id
             WHERE m.can_open_position;
         """)
-    if SETTINGS.get("fixed_pool") or SETTINGS.get("per_window_training"):
+    if not HOLDOUT_START or SETTINGS.get("fixed_pool") or SETTINGS.get("per_window_training"):
         # 训练采用供应商披露后的财报数值；更新时间仅供历史版本审计。
         queries = []
         for h in HORIZONS:
+            window_holdout_check = (
+                f"WHEN m.split='development' AND m.end_{h} >= '{HOLDOUT_START}' THEN 'overlaps_holdout'"
+                if HOLDOUT_START else ""
+            )
+            missing_end = f"WHEN m.end_{h} IS NULL THEN 'window_end_unavailable'" if not HOLDOUT_START else ""
             queries.append(f"""
-                SELECT m.code, m.day, m.split, {h} AS horizon, m.end_{h} AS end_day,
+                SELECT m.code, m.day, {"m.split," if HOLDOUT_START else ""} {h} AS horizon, m.end_{h} AS end_day,
                        m.return_{h} AS stock_return, m.signal_close, m.pe_ttm, m.pb_mrq,
                        m.dividend_yield, m.financial, m.technical, m.valuation, m.final, m.signal,
                        CASE WHEN m.signal_close IS NULL THEN 'signal_close_unavailable'
                             WHEN m.next_open IS NULL THEN 'next_open_unavailable'
+                            {missing_end}
                             WHEN m.return_{h} IS NULL THEN 'window_close_unavailable'
-                            WHEN m.split='development' AND m.end_{h} >= '{HOLDOUT_START}' THEN 'overlaps_holdout'
+                            {window_holdout_check}
                             WHEN m.missing_scores OR m.final IS NULL OR m.signal IS NULL THEN 'missing_score'
                             WHEN m.dividend_yield IS NULL THEN 'missing_dividend_yield'
                             ELSE 'eligible' END AS status
@@ -103,33 +113,39 @@ with sqlite3.connect(DB) as db:
         db.execute("CREATE VIEW training_samples AS SELECT * FROM training_candidates WHERE status='eligible'")
     # 仅本次审计使用。逐年覆盖、分类计数和一致性断言共享一次资格关联。
     db.execute(f"""CREATE TEMP TABLE audit_members AS
-        SELECT day,code,split,model_status,missing_scores,missing_labels,
+        SELECT day,code,{split_column}model_status,missing_scores,missing_labels,
                final,signal,signal_close,next_open,dividend_yield,{latest_endpoint}
         FROM daily_model_eligibility WHERE can_open_position""")
+    crosses_holdout = (
+        f"sum(split='development' AND {latest_endpoint} >= '{HOLDOUT_START}') AS crosses_holdout,"
+        if HOLDOUT_START else ""
+    )
     coverage = [dict(row) for row in db.execute(f"""
         SELECT substr(day,1,4) AS year, count(*) AS rows,
                sum(missing_scores OR final IS NULL OR signal IS NULL) AS missing_scores,
                sum(missing_labels) AS missing_labels,
                sum(signal_close IS NULL) AS missing_signal_close,
                sum(NOT missing_scores AND final IS NOT NULL AND signal IS NOT NULL AND NOT missing_labels) AS both_complete,
-               sum(split='development' AND {latest_endpoint} >= ?) AS crosses_holdout,
+               {crosses_holdout}
                sum(model_status='eligible') AS model_eligible
         FROM audit_members GROUP BY 1 ORDER BY 1
-    """, (HOLDOUT_START,))]
+    """)]
     label_status = dict(db.execute("""
         SELECT CASE WHEN next_open IS NULL THEN 'next_open_unavailable'
                     WHEN missing_labels THEN 'window_close_unavailable'
                     ELSE 'complete' END, count(*) FROM audit_members GROUP BY 1
     """).fetchall())
-    model_status = [dict(row) for row in db.execute("""
-        SELECT split,model_status,count(*) AS rows FROM audit_members GROUP BY 1,2
+    model_status = [dict(row) for row in db.execute(f"""
+        SELECT {split_column}model_status,count(*) AS rows
+        FROM audit_members GROUP BY {split_column}model_status
     """)]
     assert sum(r["rows"] for r in coverage) == sum(label_status.values())
-    assert db.execute(f"""
-        SELECT count(*) FROM audit_members
-        WHERE model_status='eligible' AND split='development'
-          AND {latest_endpoint} >= ?
-    """, (HOLDOUT_START,)).fetchone()[0] == 0
+    if HOLDOUT_START:
+        assert db.execute(f"""
+            SELECT count(*) FROM audit_members
+            WHERE model_status='eligible' AND split='development'
+              AND {latest_endpoint} >= ?
+        """, (HOLDOUT_START,)).fetchone()[0] == 0
     if interface_mode:
         assert db.execute("""
             SELECT count(*) FROM verified_daily_financial
@@ -177,7 +193,7 @@ with sqlite3.connect(DB) as db:
             continue
         assert db.execute("SELECT can_open_position FROM daily_samples WHERE code=? AND day=?", (code,previous)).fetchone()[0]==1
         assert db.execute("SELECT count(*) FROM daily_samples WHERE code=? AND day=? AND can_open_position", (code,effective)).fetchone()[0]==0
-    groups = {(r["split"], r["model_status"]): r["rows"] for r in model_status}
+    groups = {(r.get("split"), r["model_status"]): r["rows"] for r in model_status}
     missing_financial = sum(n for (_, status), n in groups.items() if status == "missing_score")
     missing_dividend = sum(n for (_, status), n in groups.items() if status == "missing_dividend_yield")
     blockers = ([] if use_interface_values else ["后续更新的结构化财务字段尚缺历史版本核验"]
@@ -187,8 +203,11 @@ with sqlite3.connect(DB) as db:
         blockers.append("接口财务字段及逐日评分覆盖" if interface_mode else "历史财务原文及逐日评分覆盖")
     if missing_dividend and not use_interface_values:
         blockers.append("已评分样本缺少可核验股息率")
-    if not SETTINGS.get("fixed_pool") and not all(groups.get((split, "eligible")) for split in ("development","holdout")):
-        blockers.append("开发集或留出集为空")
+    if HOLDOUT_START:
+        if not SETTINGS.get("fixed_pool") and not all(groups.get((split, "eligible")) for split in ("development","holdout")):
+            blockers.append("开发集或留出集为空")
+    elif not db.execute("SELECT 1 FROM training_samples LIMIT 1").fetchone():
+        blockers.append("没有特征和收益标签齐全的样本")
     if SETTINGS.get("index_membership"):
         try:
             pool_validation = audit_frozen_membership(db, ROOT, SETTINGS)
@@ -207,23 +226,26 @@ with sqlite3.connect(DB) as db:
     if not pool_ok and not SETTINGS.get("fixed_pool"):
         blockers.append("历史成分公告和逐日名单复核")
     report: dict[str, object] = dict(release_ready=not blockers, dividend_coverage=dividend_summary, coverage=coverage, fixed_window_eligibility=label_status,
-                  model_eligibility=model_status, holdout_start=HOLDOUT_START, pool_validation=pool_validation,
+                  model_eligibility=model_status, pool_validation=pool_validation,
                   release_blockers=blockers)
+    if HOLDOUT_START:
+        report["holdout_start"] = HOLDOUT_START
     if interface_mode:
         report["financial_source"] = "东方财富财报"
         report["financial_date_policy"] = "按接口披露日使用接口当前返回值，保留接口更新时间"
-        report["eligible_with_later_updates"] = dict(db.execute("""
-            SELECT model.split, count(*) FROM audit_members model
+        later_updates = db.execute(f"""
+            SELECT {"model.split," if HOLDOUT_START else ""} count(*) FROM audit_members model
             JOIN interface_financial_days d USING(code,day)
             JOIN financial_snapshot_timing t USING(snapshot_id)
             WHERE model.model_status='eligible' AND t.latest_update >= d.day
-            GROUP BY model.split
-        """).fetchall())
+            {"GROUP BY model.split" if HOLDOUT_START else ""}
+        """)
+        report["eligible_with_later_updates"] = dict(later_updates) if HOLDOUT_START else later_updates.fetchone()[0]
         report["financial_availability"] = json.loads((ROOT / "interface-financial-coverage.json").read_bytes())
     if show_timing:
-        report["point_in_time_eligibility"] = [dict(r) for r in db.execute("""
-            SELECT split, point_in_time_status AS status, count(*) AS rows
-            FROM daily_point_in_time_eligibility GROUP BY 1, 2 ORDER BY 1, 2
+        report["point_in_time_eligibility"] = [dict(r) for r in db.execute(f"""
+            SELECT {split_column}point_in_time_status AS status, count(*) AS rows
+            FROM daily_point_in_time_eligibility GROUP BY {split_column}status ORDER BY {split_column}status
         """)]
     out = ROOT / ("hs300-daily-interface-release-audit.json" if interface_mode else "hs300-daily-release-audit.json")
     temp = out.with_suffix(".part")
