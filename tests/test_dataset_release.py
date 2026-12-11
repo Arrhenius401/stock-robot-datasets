@@ -5,6 +5,7 @@ from datetime import date
 
 import pytest
 
+from dataset import copy_verified_inputs
 from pipeline.dataset_release import AUDIT_NAME, fingerprint, new_range_gaps, publish
 from pipeline.label_maturity import (
     calendar_document,
@@ -153,3 +154,15 @@ def test_restore_checks_archived_digest_and_can_create_catalog(tmp_path):
     assert json.loads(catalog.read_bytes())["datasets"][0]["database_sha256"] == digest
     with pytest.raises(ValueError, match="已有数据集"):
         publish(catalog, "h30269", restored, restore_sha=digest)
+
+
+def test_scoring_copy_is_independent_from_base_input(tmp_path):
+    base, work = tmp_path / "base", tmp_path / "work"
+    base.mkdir()
+    source = base / "prices.json"
+    source.write_bytes(b"original")
+    stats = copy_verified_inputs(base, work, {"prices.json": fingerprint(source)})
+    assert stats["copied_files"] == 1
+    assert stats["linked_files"] == 0
+    (work / source.name).write_bytes(b"modified")
+    assert source.read_bytes() == b"original"

@@ -290,7 +290,7 @@ def stage_input(cache, work, settings, pool_input=None):
 
 
 def copy_verified_inputs(base, work, inputs):
-    """复用已冻结的基础输入，跨磁盘时复制，在评分前核对摘要。"""
+    """复制已冻结的基础输入并核对副本摘要。"""
     entries = []
     for name, expected in inputs.items():
         relative = Path(name)
@@ -303,24 +303,14 @@ def copy_verified_inputs(base, work, inputs):
 
     def copy_file(entry):
         source, dest, expected = entry
-        try:
-            os.link(source, dest)
-        except OSError:
-            shutil.copy2(source, dest)
-            linked = False
-        else:
-            linked = True
+        shutil.copy2(source, dest)
         if fingerprint(dest) != expected:
             raise ValueError(f"输入快照已改变：{dest.relative_to(work)}")
-        return linked, dest.stat().st_size
+        return dest.stat().st_size
 
-    stats = {"copied_files": 0, "copied_bytes": 0, "linked_files": 0, "linked_bytes": 0, "io_threads": 4}
     with ThreadPoolExecutor(max_workers=4) as pool:
-        for linked, size in pool.map(copy_file, entries):
-            prefix = "linked" if linked else "copied"
-            stats[prefix + "_files"] += 1
-            stats[prefix + "_bytes"] += size
-    return stats
+        size = sum(pool.map(copy_file, entries))
+    return {"copied_files": len(entries), "copied_bytes": size, "linked_files": 0, "linked_bytes": 0, "io_threads": 4}
 
 
 def main():

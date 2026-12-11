@@ -131,6 +131,8 @@ python dataset.py score --base "基础构建目录" --model-src "../stock_robot/
 
 用 `--score-config thresholds.json` 覆盖阈值，例如 `{"thresholds":{"attack":8,"watch":5}}`。`--reuse-scores-from` 可按输入指纹复用旧库评分。自动并发最多 8 个工作进程，也可明确指定 `--cpu-workers 4`。评分配置和源码记录在 `score-config.json` 和 `model-source/`。如果查询只使用一个评分模型，从 `interface-daily-models.json` 取得指纹，按 `(code, day)` 关联 `verified_daily_scores` 并筛选 `fingerprint`。
 
+评分目录保存独立的基础输入副本，评分前会核对副本摘要。两份目录可以分别归档，磁盘占用以清单中的 `staging.copied_bytes` 为准。
+
 - 用 `--repair-evidence config/data-gap-evidence.json` 应用已核验的分红和历史市净率修复。应用情况写到 `data-gap-repair-audit.json`。
 - 用 `--sw-industry-source` 提供 `StockClassifyUse_stock.xls` 和 `SwClassCode_2021.xls`，补齐缺少的申万行业历史。已有行业区间会保留。
 - `end` 是最后一个观察日，收益标签还需要后续行情。`quote_end` 是行情截止上限。若输入有 `label-cutoff.json`，取两者较早的日期。新构建从输入目录的 `trading-calendar.json` 定位观察日和标签日期。正常采集会准备它，也可单独运行 `python dataset.py collect-calendar --dataset hs300 --model-src "../stock_robot/src"`。构建清单记录基准日线漏掉的交易日，发布检查会列出已有标签起止日的变化。
