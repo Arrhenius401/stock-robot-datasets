@@ -180,17 +180,24 @@ coverage = backfill(
 print(coverage.filled_rows, coverage.target_rows, coverage.missing_rows)
 ```
 
-`adapter` 由调用方提供。可传 `start` 和 `end` 限定观察日期，两端都包含。默认覆盖 `daily_samples` 全部观察记录。特征库以 SHA-256 绑定原快照，`feature_versions` 记录版本和覆盖统计。口径变化时使用新版本。
+`adapter` 由调用方提供。可传 `start` 和 `end` 限定观察日期，两端都包含。默认回填 `daily_samples` 全部观察记录，传入 `members_only=True` 可只回填当日成分。结果中的 `member_coverage` 单独统计成分观察日，为空表示请求范围内没有成分记录。`feature_versions` 记录版本、回填范围和覆盖行数。口径变化时使用新版本。
 
-使用特征前，将快照的 SHA-256 与特征库 `feature_snapshot` 的值核对。在原快照上按股票、日期和指定版本关联。缺失字段保留为空。基础库查询可以改用 `price_samples`。
+读取时用 `open_feature_snapshot()` 校验快照摘要和字段版本。缺失字段保留为空。基础库查询可以改用 `price_samples`。
 
-```sql
-ATTACH DATABASE 'path/to/features.sqlite' AS features;
-SELECT s.code, s.day, s.horizon, s.stock_return, f.value
-FROM training_samples AS s
-LEFT JOIN features.feature_values AS f
-  ON f.code = s.code AND f.day = s.day
- AND f.field = 'example_field' AND f.version = 'v1';
+```python
+from pipeline.field_backfill import open_feature_snapshot
+
+field, version = "example_field", "v1"
+with open_feature_snapshot(
+    Path("path/to/snapshot.sqlite"), Path("path/to/features.sqlite"),
+    field=field, version=version,
+) as db:
+    samples = db.execute("""
+        SELECT s.code, s.day, s.horizon, s.stock_return, f.value
+        FROM training_samples AS s
+        LEFT JOIN features.feature_values AS f
+          ON f.code = s.code AND f.day = s.day AND f.field = ? AND f.version = ?
+    """, (field, version)).fetchmany(100)
 ```
 
 </details>
