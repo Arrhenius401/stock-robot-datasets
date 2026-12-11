@@ -5,11 +5,12 @@ import json
 import os
 from contextlib import closing
 from datetime import datetime
+from itertools import islice
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
 
-from .collection_cache import collection_lock
+from .collection_cache import atomic_json, collection_lock
 from .dataset_layout import RELEASE_AUDIT, artifact, index_identity, registry
 from .snapshot_comparison import coverage_regressions, read_db
 
@@ -28,7 +29,7 @@ def verify_inputs(directory, files):
             raise ValueError(f"构建输入摘要不符：{relative}")
 
 
-def new_range_gaps(database, previous_start=None, previous_end=None, previous=None):
+def iter_range_gaps(database, previous_start=None, previous_end=None, previous=None, *, full_tracking=False):
     """按字段找出新增且没有证据说明的缺口。"""
     with closing(read_db(database)) as db:
         columns = {row[1] for row in db.execute("PRAGMA table_info(daily_model_eligibility)")}
@@ -58,11 +59,12 @@ def new_range_gaps(database, previous_start=None, previous_end=None, previous=No
             "dividend_yield": "0",
         }
         fields = []
+        row_scope = "1" if full_tracking else "s.can_open_position"
         for field, explained in quality.items():
             sql = f"""
                 SELECT s.code, s.day, NULL AS horizon, '{field}' AS field, 'unexplained_missing' AS reason
                 FROM daily_model_eligibility AS s {baseline}
-                WHERE s.can_open_position AND s.{field} IS NULL AND {new_day}
+                WHERE {row_scope} AND s.{field} IS NULL AND {new_day}
                   AND NOT EXISTS (
                       SELECT 1 FROM daily_data_exclusions AS x WHERE x.code=s.code AND x.day=s.day AND ({explained})
                   )
@@ -89,7 +91,7 @@ def new_range_gaps(database, previous_start=None, previous_end=None, previous=No
                             ELSE coalesce(m.status,'unexplained_missing') END AS reason
                 FROM daily_model_eligibility AS s {baseline} {old_maturity}
                 LEFT JOIN label_maturity AS m ON m.day=s.day AND m.horizon={horizon}
-                WHERE s.can_open_position AND (
+                WHERE {row_scope} AND (
                     {lost_date} OR (
                         {scope} AND s.return_{horizon} IS NULL AND m.status IS NOT 'pending_maturity'
                         AND NOT EXISTS (
@@ -103,10 +105,15 @@ def new_range_gaps(database, previous_start=None, previous_end=None, previous=No
                     )
                 )
             """)
-        gaps = db.execute(" UNION ALL ".join(fields) + " LIMIT 20", {
+        gaps = db.execute(" UNION ALL ".join(fields), {
             "start": previous_start, "end": previous_end,
-        }).fetchall()
-    return [dict(zip(("code", "day", "horizon", "field", "reason"), row)) for row in gaps]
+        })
+        for row in gaps:
+            yield dict(zip(("code", "day", "horizon", "field", "reason"), row))
+
+
+def new_range_gaps(database, previous_start=None, previous_end=None, previous=None):
+    return list(islice(iter_range_gaps(database, previous_start, previous_end, previous), 20))
 
 
 def verify_snapshot(database, *, require_release=True):
@@ -116,7 +123,9 @@ def verify_snapshot(database, *, require_release=True):
     manifest = json.loads(manifest_file.read_bytes())
     audit_file = artifact(directory, RELEASE_AUDIT)
     audit = json.loads(audit_file.read_bytes())
-    if require_release and (audit.get("release_ready") is not True or audit.get("release_blockers")):
+    accepted_release = (manifest.get("managed_request") and manifest.get("status") == "ready_with_gaps"
+                        and audit.get("gap_count", 0) > 0 and audit.get("release_blockers") == ["data_gaps"])
+    if require_release and not accepted_release and (audit.get("release_ready") is not True or audit.get("release_blockers")):
         raise ValueError(f"发布审计未通过：{audit.get('release_blockers')}")
     actual_sha = fingerprint(database)
     if actual_sha != manifest["database_sha256"] or fingerprint(audit_file) != manifest.get("release_audit_sha256"):
@@ -124,6 +133,24 @@ def verify_snapshot(database, *, require_release=True):
     sources = directory / "sources.json"
     if fingerprint(sources) != manifest["source_manifest_sha256"]:
         raise ValueError("候选库来源清单摘要不一致")
+    if manifest.get("managed_request"):
+        gap_file = directory / "data-gaps.csv"
+        gap_sha = fingerprint(gap_file)
+        if gap_sha != manifest["gap_sha256"] or gap_sha != audit["gap_sha256"]:
+            raise ValueError("Dataset gaps do not match their recorded digest.")
+        if manifest["kind"] != manifest["settings"]["dataset_type"]:
+            raise ValueError("Dataset type does not match the frozen configuration.")
+        if require_release and manifest["status"] not in {"ready", "ready_with_gaps"}:
+            raise ValueError("The managed dataset has not been finalized.")
+        if manifest["status"] == "ready_with_gaps":
+            acceptance = json.loads((directory / "accepted-gaps.json").read_bytes())
+            if (acceptance != manifest.get("accepted_gaps")
+                    or (audit.get("accepted_gaps") is not None and acceptance != audit["accepted_gaps"])
+                    or acceptance["gap_sha256"] != gap_sha or acceptance["version"] != manifest["version"]
+                    or acceptance["gap_count"] != audit["gap_count"]):
+                raise ValueError("Gap acceptance does not match this dataset version.")
+        elif require_release and audit["gap_count"]:
+            raise ValueError("The dataset has unaccepted gaps.")
     inputs = json.loads(sources.read_bytes())
     verify_inputs(directory, inputs["inputs"])
     verify_inputs(directory / "model-source", inputs["model_files"])
@@ -133,17 +160,60 @@ def verify_snapshot(database, *, require_release=True):
         if db.execute("PRAGMA quick_check").fetchone() != ("ok",):
             raise ValueError("候选库 SQLite 完整性检查失败")
         required = {"daily_samples", "label_maturity", "training_candidates", "training_samples"}
+        if manifest.get("managed_request"):
+            if manifest["kind"] == "prices":
+                required = {"price_observations", "securities"}
+            required.add("data_gaps")
+            if db.execute("SELECT count(*) FROM data_gaps").fetchone()[0] != audit["gap_count"]:
+                raise ValueError("The database gap count does not match the audit.")
         installed = {name for (name,) in db.execute("SELECT name FROM sqlite_schema")}
         if not required <= installed:
             raise ValueError("候选库缺少训练记录或标签到期结构")
     return manifest, audit, actual_sha
 
 
+def publish_managed(catalog, index, database, manifest, actual_sha, *, restore_sha=None):
+    if index != manifest["dataset_id"]:
+        raise ValueError("The publication target does not match the dataset request.")
+    if restore_sha and actual_sha != restore_sha.lower():
+        raise ValueError("The restored database does not match its archived digest.")
+    catalog = catalog.resolve()
+    catalog.parent.mkdir(parents=True, exist_ok=True)
+    with collection_lock(catalog.parent, f"publish-{catalog.name}"):
+        document: dict[str, Any] = json.loads(catalog.read_bytes()) if catalog.is_file() else {"datasets": []}
+        matches = [entry for entry in document["datasets"] if entry["index"] == index]
+        if len(matches) > 1:
+            raise ValueError("The catalog has duplicate entries for this dataset.")
+        previous = matches[0] if matches else None
+        if previous and previous.get("request") != manifest["request"]:
+            raise ValueError("The registered dataset has a different normalized request.")
+        if previous and restore_sha:
+            raise ValueError("This dataset is already registered.")
+        entry = {"index": index, "name": index, "request": manifest["request"], "type": manifest["kind"],
+                 "status": manifest["status"], "version": manifest["version"],
+                 "start": manifest["settings"]["start"], "end": manifest["settings"]["end"],
+                 "horizons": manifest["settings"]["horizons"], "gap_count": manifest["gap_count"],
+                 "database": Path(os.path.relpath(database, catalog.parent)).as_posix(),
+                 "manifest": Path(os.path.relpath(database.parent / "manifest.json", catalog.parent)).as_posix(),
+                 "database_sha256": actual_sha, "eligible": manifest.get("training_rows_by_horizon", {})}
+        versions = list(previous.get("versions", [])) if previous else []
+        if previous and previous["version"] != entry["version"]:
+            versions.append({key: value for key, value in previous.items() if key != "versions"})
+        entry["versions"] = list({item["version"]: item for item in versions
+                                  if item["version"] != entry["version"]}.values())
+        document["datasets"] = [item for item in document["datasets"] if item["index"] != index] + [entry]
+        document["updated"] = datetime.now().astimezone().date().isoformat()
+        atomic_json(catalog, document)
+    return entry
+
+
 def publish(catalog, index, database, *, restore_sha=None):
-    catalog = catalog.resolve(strict=restore_sha is None)
     database = database.resolve(strict=True)
     manifest_file = database.parent / "manifest.json"
     manifest, audit, actual_sha = verify_snapshot(database)
+    if manifest.get("managed_request"):
+        return publish_managed(catalog, index, database, manifest, actual_sha, restore_sha=restore_sha)
+    catalog = catalog.resolve(strict=restore_sha is None)
     settings = manifest["settings"]
     if restore_sha and actual_sha != restore_sha.lower():
         raise ValueError("待恢复快照与归档登记的 SHA-256 不一致")

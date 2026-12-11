@@ -77,7 +77,7 @@ def label_calendar(root, calendar, quote_end, *, quote_start=None, allow_legacy=
     return observed, sessions, cutoff, verified_through
 
 
-def write_label_maturity(db, observed, sessions, cutoff, verified_through, horizons):
+def write_label_maturity(db, observed, sessions, cutoff, verified_through, horizons, *, full_tracking=False):
     db.execute("""CREATE TABLE label_maturity (
         day TEXT, horizon INTEGER, status TEXT NOT NULL, expected_end_day TEXT,
         sessions_after_latest_quote INTEGER, candidate_rows INTEGER NOT NULL,
@@ -86,7 +86,7 @@ def write_label_maturity(db, observed, sessions, cutoff, verified_through, horiz
     last = positions[observed[-1]]
     rows = []
     for day, count in db.execute(
-        "SELECT day, count(*) FROM daily_samples WHERE can_open_position GROUP BY day"
+        f"SELECT day, count(*) FROM daily_samples WHERE {'1' if full_tracking else 'can_open_position'} GROUP BY day"
     ):
         index = positions[day]
         for horizon in horizons:

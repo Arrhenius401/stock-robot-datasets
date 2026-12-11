@@ -70,7 +70,12 @@ def fetch(symbol):
 if __name__ == "__main__":
     OUT.mkdir(exist_ok=True)
     with collection_lock(ROOT, "eastmoney"), collection_runtime(5) as runtime:
-        results = list(runtime.map_completed(fetch, sorted({s[3:] for s in CODES})))
+        symbols = sorted({s[3:] for s in CODES})
+        results = []
+        for completed, result in enumerate(runtime.map_completed(fetch, symbols), 1):
+            results.append(result)
+            if SETTINGS.get("managed_request"):
+                print(f"DATASET_PROGRESS {completed} {len(symbols)} {results.count(False)}", flush=True)
     print(json.dumps(dict(source="东财分红", failed_symbols=results.count(False), **runtime.summary())))
     if not all(results):
         raise SystemExit(1)

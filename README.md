@@ -1,6 +1,6 @@
 # Stock Robot 数据仓
 
-用沪深 A 股历史数据构建收益预测样本。SQLite 中保存行情、估值、规则评分，以及未来 **20、40、60、120、250 个交易日**的价格收益标签。
+指定沪深 A 股指数或股票池及日期区间，生成可复现的 SQLite 数据集，并可导出 CSV 或 XLSX。默认综合集包含行情、估值、财务、规则评分，以及未来 **20、40、60、120、250 个交易日**的价格收益标签；也可只构建行情集。
 
 [现有数据集](#现有数据集) · [读取数据](#读取数据) · [构建数据](#构建数据) · [进阶操作](#进阶操作)
 
@@ -17,7 +17,7 @@
 
 ## 读取数据
 
-`training_samples` 每行是一只股票、一个观察日和一个预测期限。下面的查询以 **2025-01-01** 划分数据，取 **120 日**预测的训练样本。
+综合集的 `training_samples` 每行是一只股票、一个观察日和一个预测期限。新入口不预设开发集或留出集，使用者自行划分。下面的查询以 **2025-01-01** 划分数据，取 **120 日**预测的训练样本。
 
 ```sql
 SELECT code, day, financial, technical, valuation, stock_return
@@ -66,31 +66,70 @@ validation = load_model_samples(database, start=boundary, horizons=horizons)
 
 ## 构建数据
 
-在仓库根目录运行命令。采集、评分和完整建库使用安装了 Stock Robot 及相关依赖的 Python 环境，`--model-src` 指向主仓的 `src/`。以下示例假设两个仓库并排。 [主仓环境说明](https://github.com/Arrhenius401/stock_robot/blob/main/docs/开发与维护.md)
+在仓库根目录、安装了 Stock Robot 的 Python 环境中运行。Windows 可直接使用 `../stock_robot/.venv/Scripts/python.exe`。综合评分默认选择 `local/model/src`，没有时使用已安装模型；需要指定版本时传 `--model-src ../stock_robot/src`。[主仓环境说明](https://github.com/Arrhenius401/stock_robot/blob/main/docs/开发与维护.md)
 
-已有登记数据集的本地输入时，可以直接重建。默认从 `local/datasets/<数据集>/inputs/` 读取，也可传 `--cache`。
+构建2022—2024年的创业板指综合集：
 
 ```text
-python dataset.py build --dataset hs300 --model-src "../stock_robot/src"
+python dataset.py build --index 399006 --start 2022-01-01 --end 2024-12-31
 ```
 
-构建会在 `local/builds/` 下创建目录，并生成带 `database` 路径的结果清单。打开对应的 `training.sqlite` 即可查询。要切换本地当前快照，用进阶操作里的发布命令。
+历史模式取观察期内曾入选的股票并集，每只股票在整个观察期生成适用记录，上市前和退市后的日期除外。每日成员标记保留，调入前、调出后也继续观察和评分。支持范围取决于实际成分证据，无法核验时命令会说明原因。
+
+只需当前成分这批股票的历史数据，加 `--current`；只需行情、成交量额、估值与交易状态，加 `--type prices`：
+
+```text
+python dataset.py build --index 399006 --current --start 2022-01-01 --end 2024-12-31
+python dataset.py build --index 399006 --start 2022-01-01 --end 2024-12-31 --type prices
+```
+
+`--current` 只获取当前名单，保存供应商名单日期，之后复用这份冻结名单。综合集沿用现有沪深300和红利低波的计算内容与口径，自动准备观察期前的365日行情和财务回看资料，并按交易日历准备最长250日标签所需后续行情。尚未到期、缺行情和缺财报会分别记录；行情集不采集财务，也不计算评分和标签。
+
+命令前台显示英文进度。按 Ctrl+C 保存进度，重跑原命令续建；相同请求默认复用完成版本。加 `--refresh` 建立独立新版本，保留旧版。来源补采失败不会把未完成版本切为当前版本。
+
+发现缺口时，终端最多展示20条，完整列表写入 `data-gaps.csv`，然后询问：
+
+```text
+Accept these gaps and finalize the dataset? [yes/no]
+```
+
+输入 `yes` 交付 `ready_with_gaps` 数据集，并保存绑定本次缺口的接受记录；输入 `no` 或没有输入时保留 `incomplete` 任务。缺口不会填成零或被静默删行。执行失败和摘要损坏需要先排查，不能通过接受缺口绕过。
+
+完成后终端显示数据集标识、版本、股票数、行数、缺口数及路径。`local/builds/<数据集标识>/<版本>/build/` 保存 `training.sqlite`、清单、来源原件、模型及构建源码；`local/datasets/catalog.json` 登记当前可用版本及旧版路径。综合集读取 `daily_samples` 和 `training_samples`，行情集读取 `price_observations`。请归档整个 `build/` 目录，以便离线复现。
+
+### 导出 CSV 或 XLSX
+
+从构建结果复制数据集标识：
+
+```text
+python dataset.py export --dataset <数据集标识> --format csv
+python dataset.py export --dataset <数据集标识> --format xlsx
+python dataset.py export --dataset <数据集标识> --format csv --table training_samples
+```
+
+默认导出逐日宽表，一只股票、一个观察日一行；综合集将各期限收益和状态展开为列。缺值保留为空，同时附带字段单位、原版本、审计及缺口说明。`--table` 可重复，用 SQLite 中实际存在的表名或视图名选择底层资料。
+
+默认保存到 `local/exports/`。CSV为带BOM的UTF-8，在表格软件中应将股票代码按文本导入。XLSX将代码写为文本。每卷最多100万条数据，超出自动分文件，导出清单记录各卷顺序和行数；超过Excel单元格32767字符上限的原始文本需改用CSV导出。
+
+`--output` 可指定任务或导出根目录，`--catalog` 可指定独立登记清单。复用本地资料可传 `--cache`，仅使用本地输入加 `--offline`。默认优先使用对应已登记指数的输入目录，其余请求使用 `local/cache/`。当前官方行业工作簿下载在实测环境出现TLS证书错误，已有行业缓存可复用，缺少部分会明确列入缺口。
 
 <details>
 <summary>用自己的股票名单建库</summary>
 
-把上市资料、历史行业和评分所需资料放入 `local/cache/`。在 UTF-8 的 `symbols.txt` 中每行写一个六位沪深 A 股代码，保留开头的零。例如 `000001`。重复代码会合并，上市前的日期会跳过。
+在 UTF-8 的 `symbols.txt` 中每行写一个六位沪深 A 股代码，例如 `000001`。也可使用含 `code` 列的CSV。重复代码会合并，代码的前导零须保留。
 
 ```text
 python dataset.py build --symbols symbols.txt --start 2019-01-01 --end 2024-12-31 --model-src "../stock_robot/src"
 ```
+
+带日期的CSV使用 `code,start_date,end_date`，起日包含、止日不包含，空止日表示持续在池内。日期只决定每日成员标记，文件中的全部有效股票仍在整个观察期追踪，即使成员日期与观察期没有交集。无效或非沪深A股代码会列为缺口，需要明确接受后才交付。
 
 程序优先复用本地资料，再尝试补采。只使用本地输入时加 `--offline`。
 
 </details>
 
 <details>
-<summary>按指数历史成分采集并建库</summary>
+<summary>旧版入口：手动配置历史成分与核验证据</summary>
 
 用 `index_pool.py` 导出包含 `membership.csv` 和 `manifest.json` 的目录。导出需要独立的成分核验证据，以及覆盖起止日期的基准日线。下面以创业板指为例，替换证据和日线路径。
 
@@ -123,6 +162,8 @@ python dataset.py build --config "指数构建.json" --index-pool "导出的指�
 <summary>基础库、评分和补齐构建输入</summary>
 
 用本地输入执行 `base` 只需 Python 3.11 或更高版本。打开输出中的 `base.sqlite`，查询 `price_samples`，可按 `(code, day)` 关联 `observation_facts` 读取成交量等事实。
+
+旧登记配置仍可运行 `python dataset.py build --dataset hs300 --model-src ../stock_robot/src`，保持对应历史口径。日常新请求使用上面的 `build --index` 或 `build --symbols`；旧快照不自动迁移。
 
 ```text
 python dataset.py base --dataset hs300 --output local/base-builds
@@ -170,6 +211,8 @@ python dataset.py reproduce --config "原构建目录/snapshot/fixed-config.json
 ```
 
 新构建的 `manifest.json` 记录 `comparison`。所有 `differences` 都为 0 时，比较覆盖的表和视图一致。旧实验配置保存在 `config/legacy/`。
+
+新CLI数据集的复现结果另存于指定输出目录，使用快照内的输入、构建源码和模型离线重算，并比较全部SQLite表与视图；不自动改动当前登记版本。原快照已接受的缺口仅在比较一致后继承。
 
 </details>
 

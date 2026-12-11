@@ -14,7 +14,7 @@ import tempfile
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import closing
 from datetime import date
-from importlib import metadata
+from importlib import metadata, util
 from multiprocessing import get_context
 from pathlib import Path
 from time import perf_counter
@@ -186,6 +186,7 @@ def score(work, env, cpu_limit, score_limit):
     with closing(sqlite3.connect(database, uri=True)) as target:
         with closing(read_db(shards[0])) as first, target:
             for table in tables:
+                target.execute(f"DROP TABLE IF EXISTS {table}")
                 target.execute(first.execute("SELECT sql FROM sqlite_schema WHERE name=?", (table,)).fetchone()[0])
         for shard in shards:
             target.execute("ATTACH DATABASE ? AS worker", (shard.as_uri() + "?mode=ro",))
@@ -209,6 +210,8 @@ def score(work, env, cpu_limit, score_limit):
 
 
 def required_codes(directory, settings, pool_input=None):
+    if settings.get("tracking_scope") == "full":
+        return [f"{'sh' if code.startswith('6') else 'sz'}.{code}" for code in settings["symbols"]]
     if pool_input:
         codes = {code for code, start, end in read_membership(pool_input[0])
                  if start <= settings["end"] and (not end or end > settings["start"])}
@@ -268,6 +271,9 @@ def stage_input(cache, work, settings, pool_input=None):
         "trading-calendar.json", "label-calendar.json", "label-cutoff.json",
         settings.get("historical_scoring_template"),
         settings.get("negative_valuation_proofs"),
+        "selection.json", "current-constituents.json", "collection-provenance.json", "request.json",
+        "pool-source.txt", "pool-source.json",
+        "industry-sources.json",
     }
     for name in sorted(file_names - {None}):
         if Path(name).name != name:
@@ -315,38 +321,81 @@ def copy_verified_inputs(base, work, inputs):
 
 def main():
     definitions = registry()
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["base", "score", "build", "reproduce", "compare", "collect", "collect-calendar", "collect-membership", "publish", "restore", "docs"])
-    parser.add_argument("--catalog", type=Path, help="publish 或 docs 使用的快照目录 JSON")
-    parser.add_argument("--dataset", help="选择数据集的当前配置或发布目标")
-    parser.add_argument("--candidate", type=Path, help="publish 使用的候选 SQLite 文件")
-    parser.add_argument("--snapshot", type=Path, help="restore 或 reproduce 使用的快照目录")
-    parser.add_argument("--sha256", help="恢复快照时填写原目录清单记录的数据库 SHA-256")
+    parser = argparse.ArgumentParser(description="Collect, build, verify and export Shanghai/Shenzhen A-share datasets.")
+    parser.add_argument("action", choices=["base", "score", "build", "export", "reproduce", "compare", "collect", "collect-calendar", "collect-membership", "publish", "restore", "docs"])
+    parser.add_argument("--index", help="Shanghai/Shenzhen index code or exact name")
+    parser.add_argument("--current", action="store_true", help="Use a frozen current constituent list")
+    parser.add_argument("--type", choices=["comprehensive", "prices"], default="comprehensive", help="Dataset type (default: comprehensive)")
+    parser.add_argument("--format", choices=["csv", "xlsx"], help="Export format")
+    parser.add_argument("--table", action="append", help="Export an underlying table (repeatable; default: daily wide table)")
+    parser.add_argument("--catalog", type=Path, help="Dataset catalog JSON")
+    parser.add_argument("--dataset", help="Registered dataset identifier or legacy configuration")
+    parser.add_argument("--candidate", type=Path, help="Candidate SQLite database for publish")
+    parser.add_argument("--snapshot", type=Path, help="Frozen snapshot directory for restore or reproduce")
+    parser.add_argument("--sha256", help="Archived database SHA-256 for restore")
     parser.add_argument("--frozen-input", type=Path, help=argparse.SUPPRESS)
-    parser.add_argument("--base", type=Path, help="score 使用的基础构建目录")
-    parser.add_argument("--score-config", type=Path, help="score 使用的规则设置 JSON，可覆盖 thresholds")
+    parser.add_argument("--base", type=Path, help="Base snapshot directory for score")
+    parser.add_argument("--score-config", type=Path, help="Scoring threshold overrides as JSON")
     parser.add_argument("--config", type=Path)
-    parser.add_argument("--index-pool", type=Path, help="index_pool.py 导出的历史成分目录，须与 --config 日期一致")
-    parser.add_argument("--symbols", type=Path, help="每行一个六位 A 股代码")
+    parser.add_argument("--index-pool", type=Path, help="Legacy verified constituent directory matching the configuration dates")
+    parser.add_argument("--symbols", type=Path, help="UTF-8 stock list or CSV with optional membership dates")
     parser.add_argument("--start")
     parser.add_argument("--end")
-    parser.add_argument("--holdout-start", help="仅用于复现旧版带固定分组的构建")
-    parser.add_argument("--offline", action="store_true", help="仅使用现有缓存构建固定股票池")
-    parser.add_argument("--cache", type=Path, help="原始输入目录，--dataset 默认使用对应数据集的 inputs")
+    parser.add_argument("--holdout-start", help="Legacy split date, only for historical reproduce commands")
+    parser.add_argument("--offline", action="store_true", help="Use available local inputs without network requests")
+    parser.add_argument("--cache", type=Path, help="Existing source input directory")
     parser.add_argument("--repair-evidence", type=Path,
-                        help="按已核验的分红和市净率证据补齐构建快照")
+                        help="Verified dividend and book-value repair evidence")
     parser.add_argument("--sw-industry-source", type=Path,
-                        help="包含申万个股行业历史和 2021 版行业字典工作簿的目录")
-    parser.add_argument("--model-src", type=Path, default=LOCAL / "model/src")
+                        help="Directory with SW industry history and dictionary workbooks")
+    parser.add_argument("--model-src", type=Path, help="Scoring source directory (frozen local model or installed Stock Robot by default)")
     parser.add_argument("--baseline", type=Path, default=artifact(LOCAL / "baseline", DATABASE),
-                        help="compare 或 reproduce 使用的基线 SQLite")
-    parser.add_argument("--reuse-scores-from", type=Path, help="从已有构建按输入指纹增量复用评分")
+                        help="Baseline SQLite database for compare or reproduce")
+    parser.add_argument("--reuse-scores-from", type=Path, help="Reuse matching scoring input fingerprints from a database")
     parser.add_argument("--score-workers", choices=["auto", *map(str, range(1, 9))])
-    parser.add_argument("--cpu-workers", help="整次构建的 CPU 进程上限，auto 或正整数")
-    parser.add_argument("--date", action="append", default=[], help="历史成分快照日期，可重复")
-    parser.add_argument("--refresh", action="store_true", help="重新拉取现有行情、财务和分红缓存")
-    parser.add_argument("--output", type=Path, default=LOCAL / "builds")
+    parser.add_argument("--cpu-workers", help="CPU process budget, auto or a positive integer")
+    parser.add_argument("--date", action="append", default=[], help="Constituent snapshot date (repeatable)")
+    parser.add_argument("--refresh", action="store_true", help="Refresh applicable source data into a new version")
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args()
+    args.output = args.output or LOCAL / ("exports" if args.action == "export" else "builds")
+    if args.model_src is None:
+        args.model_src = LOCAL / "model/src"
+        if not (args.model_src / "analysis/stock_model.py").is_file():
+            try:
+                installed_model = util.find_spec("analysis.stock_model")
+            except ModuleNotFoundError:
+                installed_model = None
+            if installed_model is not None and installed_model.origin:
+                args.model_src = Path(installed_model.origin).resolve().parents[1]
+    if args.action == "reproduce" and args.frozen_input:
+        frozen_manifest = json.loads((args.frozen_input / "manifest.json").read_bytes())
+        if frozen_manifest.get("managed_request"):
+            from pipeline.managed_build import reproduce
+
+            return reproduce(args, sys.modules[__name__])
+    if args.action == "export":
+        if not args.dataset or not args.format:
+            parser.error("export requires --dataset and --format.")
+        from pipeline.dataset_export import export_dataset
+
+        try:
+            return export_dataset(args, sys.modules[__name__])
+        except (OSError, ValueError, KeyError, sqlite3.Error) as error:
+            parser.error(str(error))
+    if args.format or args.table:
+        parser.error("--format and --table are used with export.")
+    if args.action == "build" and (args.index or args.symbols):
+        if args.config or args.dataset or args.index_pool or args.base or args.holdout_start:
+            parser.error("Direct build requests use --index or --symbols and --start/--end. Use legacy configuration options separately.")
+        from pipeline.managed_build import build
+
+        try:
+            return build(args, sys.modules[__name__])
+        except (OSError, ValueError, RuntimeError, KeyError, sqlite3.Error) as error:
+            parser.error(str(error))
+    if args.index or args.current or args.type != "comprehensive":
+        parser.error("--index, --current and --type are used with direct build requests.")
     if args.dataset and not re.fullmatch("[a-z0-9][a-z0-9-]*", args.dataset):
         parser.error("--dataset 需要小写数据集标识")
     if args.action == "restore":

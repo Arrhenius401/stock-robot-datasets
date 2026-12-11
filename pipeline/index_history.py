@@ -6,6 +6,7 @@ import re
 import tempfile
 from datetime import date, timedelta
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
 import requests
@@ -27,7 +28,7 @@ def stock_set(values):
     return codes
 
 
-def replay(changes, snapshot, start, end):
+def replay(changes, snapshot, start, end, *, allow_partial=False) -> tuple[list[tuple[str, str, str]], str, str]:
     table = read_sheet(changes, {"开始日期", "结束日期", "调整类型", "样本代码"})
     anchor = read_sheet(snapshot, {"日期", "样本代码"})
     dates = anchor["日期"].unique()
@@ -63,64 +64,87 @@ def replay(changes, snapshot, start, end):
         active.update(dict.fromkeys(current - active.keys(), day.isoformat()))
     if through is None or through < cutoff or active.keys() != stock_set(anchor["样本代码"]):
         raise ValueError(f"{cutoff} 的调样重建结果未通过完整快照核对")
-    if lower is None or not lower <= start <= end <= cutoff:
+    overlaps = lower is not None and max(lower, start) <= min(cutoff, end)
+    if lower is None or (not lower <= start <= end <= cutoff and not (allow_partial and overlaps)):
         raise ValueError(f"国证资料可核对区间为 {lower} 至 {cutoff}")
     return intervals + [(code, first, "") for code, first in active.items()], str(lower), str(cutoff)
 
 
-def backfill(code, start, end, cache, offline):
+def backfill(code, start, end, cache, offline, *, allow_partial=False) -> tuple[list[tuple[str, str, str]], str, str, list[dict[str, Any]]]:
     from pipeline.exchange_history import replay_exchange
 
     reasons = []
+    partial = []
     for provider in (cni_history, replay_exchange, csi_snapshot):
         try:
-            return provider(code, start, end, cache, offline)
+            options = {"allow_partial": allow_partial} if provider is cni_history else {}
+            result = provider(code, start, end, cache, offline, **options)
+            if result[1] <= start.isoformat() <= end.isoformat() <= result[2]:
+                return result
+            partial.append(result)
         except (ValueError, requests.RequestException) as error:
             reasons.append(str(error))
+    if partial:
+        return max(partial, key=lambda item: (min(end, date.fromisoformat(item[2]))
+                                             - max(start, date.fromisoformat(item[1]))).days)
     raise ValueError("无法还原完整历史成员：" + "；".join(reasons))
 
 
-def cni_history(code, start, end, cache, offline):
+def cni_history(code, start, end, cache, offline, *, allow_partial=False) -> tuple[list[tuple[str, str, str]], str, str, list[dict[str, Any]]]:
     urls = [f"https://www.cnindex.com.cn/sample-detail/download-{kind}?indexcode={code}"
             for kind in ("adjustment", "history")]
     folder = cache / "index-history" / code
     reasons = []
+    partial = []
     for path in sorted(folder.glob("*/adjustment.xlsx")):
         blobs = (path.read_bytes(), path.with_name("history.xlsx").read_bytes())
         if hashlib.sha256(b"".join(blobs)).hexdigest() != path.parent.name:
             raise ValueError("成分来源缓存校验失败")
         try:
             result = replay(*blobs, start, end)
+            source_folder = path.parent
             break
         except ValueError as error:
             reasons.append(str(error))
+            if allow_partial:
+                try:
+                    candidate = replay(*blobs, start, end, allow_partial=True)
+                    partial.append((path.parent, blobs, candidate))
+                except ValueError as partial_error:
+                    reasons.append(str(partial_error))
     else:
         if offline:
-            raise ValueError("离线缓存无法覆盖请求：" + "；".join(reasons))
-        blobs = []
-        for url in urls:
-            response = requests.get(url, timeout=(5, 25))
-            response.raise_for_status()
-            blobs.append(response.content)
-        if not blobs[0].startswith(b"PK"):
-            raise ValueError("国证缺少该指数的历史调样表")
-        result = replay(blobs[0], blobs[1], start, end)
-        folder.mkdir(exist_ok=True, parents=True)
-        target = folder / hashlib.sha256(b"".join(blobs)).hexdigest()
-        with tempfile.TemporaryDirectory(dir=folder) as tmp:
-            stage = Path(tmp) / "sources"
-            stage.mkdir()
-            for name, blob in zip(("adjustment.xlsx", "history.xlsx"), blobs, strict=True):
-                (stage / name).write_bytes(blob)
-            if not target.exists():
-                try:
-                    os.rename(stage, target)
-                except OSError:
-                    if not target.is_dir():
-                        raise
-    sources = [dict(url=url, sha256=hashlib.sha256(blob).hexdigest())
-               for url, blob in zip(urls, blobs, strict=True)]
-    return (*result, sources)
+            if not partial:
+                raise ValueError("离线缓存无法覆盖请求：" + "；".join(reasons))
+            source_folder, blobs, result = max(partial, key=lambda item: (
+                min(end, date.fromisoformat(item[2][2])) - max(start, date.fromisoformat(item[2][1]))).days)
+        else:
+            blobs = []
+            for url in urls:
+                response = requests.get(url, timeout=(5, 25))
+                response.raise_for_status()
+                blobs.append(response.content)
+            if not blobs[0].startswith(b"PK"):
+                raise ValueError("国证缺少该指数的历史调样表")
+            result = replay(blobs[0], blobs[1], start, end, allow_partial=allow_partial)
+            folder.mkdir(exist_ok=True, parents=True)
+            source_folder = folder / hashlib.sha256(b"".join(blobs)).hexdigest()
+            with tempfile.TemporaryDirectory(dir=folder) as tmp:
+                stage = Path(tmp) / "sources"
+                stage.mkdir()
+                for name, blob in zip(("adjustment.xlsx", "history.xlsx"), blobs, strict=True):
+                    (stage / name).write_bytes(blob)
+                if not source_folder.exists():
+                    try:
+                        os.rename(stage, source_folder)
+                    except OSError:
+                        if not source_folder.is_dir():
+                            raise
+    sources = [{"url": url, "sha256": hashlib.sha256(blob).hexdigest(),
+                "file": (source_folder / name).relative_to(cache).as_posix()}
+               for url, blob, name in zip(urls, blobs, ("adjustment.xlsx", "history.xlsx"), strict=True)]
+    intervals, lower, upper = result
+    return intervals, lower, upper, sources
 
 
 def csi_snapshot(code, start, end, cache, offline):
@@ -175,7 +199,8 @@ def csi_snapshot(code, start, end, cache, offline):
         for symbol in active.keys() - current:
             intervals.append((symbol, active.pop(symbol), day.isoformat()))
         active.update(dict.fromkeys(current - active.keys(), day.isoformat()))
-        sources.append(dict(url=url, sha256=digest, date=day.isoformat()))
+        sources.append(dict(url=url, sha256=digest, date=day.isoformat(),
+                            file=(folder / (digest + ".xls")).relative_to(cache).as_posix()))
         day += timedelta(days=1)
     intervals.extend((symbol, first, "") for symbol, first in active.items())
     return intervals, str(start), str(end), sources

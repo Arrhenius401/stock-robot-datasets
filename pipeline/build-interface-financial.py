@@ -16,6 +16,7 @@ from financial_evidence import FinancialEvidence
 from financial_periods import disclosed_periods
 from settings import ROOT as root
 from settings import SETTINGS, scoring_thresholds
+from tracking import observation_scope
 
 target = root / DATABASE
 source = "东方财富财报"
@@ -71,9 +72,9 @@ def build():
             DELETE FROM daily_financial_catalog;
         """)
         has_facts = db.execute("SELECT 1 FROM sqlite_schema WHERE name='financial_reports'").fetchone()
-        for (code,) in db.execute("SELECT DISTINCT code FROM daily_samples WHERE can_open_position"):
+        for (code,) in db.execute(f"SELECT DISTINCT code FROM daily_samples WHERE {observation_scope(SETTINGS)}"):
             file = root / "eastmoney-financial-snapshots" / f"{code}.json"
-            days = db.execute("SELECT day FROM daily_samples WHERE code=? AND can_open_position ORDER BY day", (code,)).fetchall()
+            days = db.execute(f"SELECT day FROM daily_samples WHERE code=? AND {observation_scope(SETTINGS)} ORDER BY day", (code,)).fetchall()
             if not file.exists():
                 stats["missing_issuer"] += len(days)
                 continue
@@ -170,7 +171,7 @@ def build():
             db.executemany("INSERT INTO daily_financial_catalog VALUES(?,?,?,?,?,?)", catalog_rows)
             db.executemany("INSERT INTO verified_daily_financial VALUES(?,?,?,?,?,?,?)", scores)
             db.executemany("INSERT INTO interface_financial_days VALUES(?,?,?)", linked)
-        assert sum(stats.values()) == db.execute("SELECT count(*) FROM daily_samples WHERE can_open_position").fetchone()[0]
+        assert sum(stats.values()) == db.execute(f"SELECT count(*) FROM daily_samples WHERE {observation_scope(SETTINGS)}").fetchone()[0]
     (root / "interface-financial-coverage.json").write_text(json.dumps(stats,indent=2), encoding="utf8")
     print(stats, flush=True)
 

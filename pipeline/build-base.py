@@ -65,7 +65,10 @@ def build_facts(db):
             facts.append((code, day, current, annual, sw_code, sw_name,
                           "available" if current else "no_disclosed_report" if source.is_file() else "missing_source",
                           dy, dy_status, *(bar.get(key) or None for key in ("open","high","low","close","volume","tradestatus"))))
-        db.executemany("INSERT INTO observation_facts VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", facts)
+            if SETTINGS.get("include_amount"):
+                facts[-1] += (bar.get("amount") or None,)
+        marks = ",".join("?" for _ in range(15 + bool(SETTINGS.get("include_amount"))))
+        db.executemany(f"INSERT INTO observation_facts VALUES({marks})", facts)
 
 
 def audit_base(db):
@@ -105,16 +108,21 @@ def audit_base(db):
 
 def main():
     with closing(sqlite3.connect(ROOT / DATABASE)) as db, db:
-        db.executescript("""
+        db.executescript(f"""
+            DROP VIEW IF EXISTS corporate_action_observations;
+            DROP TABLE IF EXISTS corporate_actions;
+            DROP TABLE IF EXISTS financial_reports;
+            DROP TABLE IF EXISTS observation_facts;
             CREATE TABLE financial_reports(code TEXT,period TEXT,notice TEXT,updated TEXT,
                 payload TEXT NOT NULL,disclosure_status TEXT NOT NULL, PRIMARY KEY(code,period)) WITHOUT ROWID;
             CREATE TABLE observation_facts(code TEXT,day TEXT,latest_period TEXT,annual_period TEXT,
                 sw_code TEXT,sw_name TEXT,financial_status TEXT,dividend_yield REAL,dividend_status TEXT,
-                open REAL,high REAL,low REAL,close REAL,volume REAL,tradestatus TEXT,PRIMARY KEY(code,day)) WITHOUT ROWID;
+                open REAL,high REAL,low REAL,close REAL,volume REAL,tradestatus TEXT
+                {', amount REAL' if SETTINGS.get('include_amount') else ''},PRIMARY KEY(code,day)) WITHOUT ROWID;
         """)
         build_facts(db)
         build_corporate_actions(db, ROOT / "corporate-actions.json")
-        create_price_views(db, HORIZONS)
+        create_price_views(db, HORIZONS, full_tracking=SETTINGS.get("tracking_scope") == "full")
         coverage = audit_base(db)
     (ROOT / "base-audit.json").write_text(json.dumps(coverage, indent=2), encoding="utf8")
 

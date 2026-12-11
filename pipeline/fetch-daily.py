@@ -126,24 +126,38 @@ def main(start, step):
     logged_in = False
     failures = []
     try:
-        for code in dict.fromkeys(([BENCHMARK] if start == 0 else []) + list(CODES[start::step])):
+        benchmark = [BENCHMARK] if start == 0 and SETTINGS.get("dataset_type") != "prices" else []
+        symbols = list(dict.fromkeys(benchmark + list(CODES[start::step])))
+        for completed, code in enumerate(symbols, 1):
             path = out / f"{code}.json"
             fields = FIELDS.split(",")[:6] if code == BENCHMARK else FIELDS.split(",")
+            if SETTINGS.get("include_amount") and code != BENCHMARK:
+                fields.append("amount")
             data = path.read_bytes() if path.exists() else None
             payload = json.loads(data) if data else dict(fields=fields, rows=[])
-            if payload["fields"] != fields:
+            upgrading = payload["fields"] != fields and set(payload["fields"]) < set(fields)
+            if upgrading:
+                original_fields = payload["fields"]
+                payload = {"fields": fields, "rows": [
+                    [dict(zip(original_fields, row)).get(field, "") for field in fields] for row in payload["rows"]
+                ]}
+            elif payload["fields"] != fields:
                 raise ValueError(f"行情缓存字段不符 {code}")
             rows = {row[0]: row for row in payload["rows"]}
-            covered = known_ranges(path, data)
+            covered = [] if upgrading else known_ranges(path, data)
             security = listing.get(code, {})
             left = max(first, date.fromisoformat(security.get("ipoDate") or first.isoformat()))
             right = min(last, date.fromisoformat(security.get("outDate") or last.isoformat()))
             if left > right:
                 if data is None:
                     publish(path, payload, [])
+                if SETTINGS.get("managed_request"):
+                    print(f"DATASET_PROGRESS {completed} {len(symbols)} {len(failures)}", flush=True)
                 continue
             gaps = missing_ranges(left, right, [] if REFRESH else covered)
             if not gaps:
+                if SETTINGS.get("managed_request"):
+                    print(f"DATASET_PROGRESS {completed} {len(symbols)} {len(failures)}", flush=True)
                 continue
             for a, b in query_chunks(gaps):
                 def fetch_chunk():
@@ -176,6 +190,8 @@ def main(start, step):
                     failures.append(dict(code=code, start=a.isoformat(), end=b.isoformat()))
                     print(code, a, b, str(error), flush=True)
                     break
+            if SETTINGS.get("managed_request"):
+                print(f"DATASET_PROGRESS {completed} {len(symbols)} {len(failures)}", flush=True)
     finally:
         if logged_in:
             bs.logout()

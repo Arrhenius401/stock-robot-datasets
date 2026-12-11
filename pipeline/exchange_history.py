@@ -35,7 +35,8 @@ def archive(url, folder, offline, sources):
         blob = response.content
         path = folder / f"{key}.{hashlib.sha256(blob).hexdigest()}"
         atomic_write(path, blob)
-    sources.append(dict(url=url, sha256=path.suffix[1:]))
+    sources.append({"url": url, "sha256": path.suffix[1:],
+                    "file": path.relative_to(folder.parents[2]).as_posix()})
     return blob
 
 

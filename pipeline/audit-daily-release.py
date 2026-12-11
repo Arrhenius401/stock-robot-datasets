@@ -5,6 +5,7 @@ from dataset_layout import DATABASE, RELEASE_AUDIT
 from label_maturity import missing_window_status
 from membership import audit_frozen_membership
 from settings import HOLDOUT_START, HORIZONS, ROOT, SETTINGS
+from tracking import observation_scope
 
 missing_labels = " OR ".join(f"s.return_{h} IS NULL" for h in HORIZONS)
 latest_endpoint = f"end_{HORIZONS[-1]}"
@@ -15,6 +16,9 @@ holdout_check = (
 )
 use_interface_values = SETTINGS.get("financial_version_policy") == "interface_disclosed"
 show_timing = use_interface_values or bool(SETTINGS.get("negative_valuation_proofs"))
+scope = observation_scope(SETTINGS)
+model_scope = observation_scope(SETTINGS, "m")
+outside_pool = "" if SETTINGS.get("tracking_scope") == "full" else "WHEN NOT can_open_position THEN 'outside_pool'"
 DB = ROOT / DATABASE
 with sqlite3.connect(DB) as db:
     db.row_factory = sqlite3.Row
@@ -38,7 +42,7 @@ with sqlite3.connect(DB) as db:
     CREATE VIEW daily_model_eligibility AS
     SELECT a.*, y.dividend_yield,
            CASE
-              WHEN NOT can_open_position THEN 'outside_pool'
+              {outside_pool}
               WHEN missing_labels THEN 'missing_label'
               WHEN signal_close IS NULL THEN 'signal_close_unavailable'
               {holdout_check}
@@ -81,7 +85,7 @@ with sqlite3.connect(DB) as db:
             FROM daily_model_eligibility m
             LEFT JOIN interface_financial_days f USING(code,day)
             LEFT JOIN financial_snapshot_timing t ON t.snapshot_id=f.snapshot_id
-            WHERE m.can_open_position;
+            WHERE {model_scope};
         """)
     if not HOLDOUT_START or SETTINGS.get("fixed_pool") or SETTINGS.get("per_window_training"):
         # 训练采用供应商披露后的财报数值；更新时间仅供历史版本审计。
@@ -108,7 +112,7 @@ with sqlite3.connect(DB) as db:
                             WHEN m.missing_scores OR m.final IS NULL OR m.signal IS NULL THEN 'missing_score'
                             WHEN m.dividend_yield IS NULL THEN 'missing_dividend_yield'
                             ELSE 'eligible' END AS status
-                FROM daily_model_eligibility m WHERE m.can_open_position
+                FROM daily_model_eligibility m WHERE {model_scope}
             """)
         db.execute("DROP VIEW IF EXISTS training_samples")
         db.execute("DROP VIEW IF EXISTS training_candidates")
@@ -118,7 +122,7 @@ with sqlite3.connect(DB) as db:
     db.execute(f"""CREATE TEMP TABLE audit_members AS
         SELECT day,code,{split_column}model_status,missing_scores,missing_labels,
                final,signal,signal_close,next_open,dividend_yield,{latest_endpoint}
-        FROM daily_model_eligibility WHERE can_open_position""")
+        FROM daily_model_eligibility WHERE {scope}""")
     crosses_holdout = (
         f"sum(split='development' AND {latest_endpoint} >= '{HOLDOUT_START}') AS crosses_holdout,"
         if HOLDOUT_START else ""

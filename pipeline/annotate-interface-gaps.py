@@ -12,6 +12,7 @@ from itertools import groupby
 from dataset_layout import DATABASE as DATABASE_NAME
 from financial_evidence import FinancialEvidence
 from settings import HORIZONS, ROOT, SETTINGS
+from tracking import observation_scope
 
 DATABASE = ROOT / DATABASE_NAME
 
@@ -45,9 +46,9 @@ def collect_price_issues(db):
         row["code"]: row
         for row in json.loads((ROOT / "baostock-listing.json").read_bytes())
     }
-    for row in db.execute("""
+    for row in db.execute(f"""
         SELECT * FROM daily_model_eligibility
-        WHERE can_open_position AND (signal_close IS NULL OR next_open IS NULL OR missing_labels)
+        WHERE {observation_scope(SETTINGS)} AND (signal_close IS NULL OR next_open IS NULL OR missing_labels)
         ORDER BY code, day
     """):
         code, day = row["code"], row["day"]
@@ -116,10 +117,10 @@ def collect_valuation_issues(db):
     if not (SETTINGS.get("negative_valuation_proofs")
             or SETTINGS.get("financial_version_policy") == "interface_disclosed"):
         return
-    for row in db.execute("""
+    for row in db.execute(f"""
         SELECT code, day, pe_ttm, pb_mrq, financial, technical, dividend_yield
         FROM daily_model_eligibility
-        WHERE can_open_position AND valuation IS NULL
+        WHERE {observation_scope(SETTINGS)} AND valuation IS NULL
         ORDER BY code, day
     """):
         code, day = row["code"], row["day"]

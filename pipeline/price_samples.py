@@ -5,7 +5,7 @@ if __package__:
 else:
     from label_maturity import missing_window_status
 
-def create_price_views(db, horizons):
+def create_price_views(db, horizons, *, full_tracking=False):
     db.execute("DROP VIEW IF EXISTS price_samples")
     db.execute("DROP VIEW IF EXISTS price_candidates")
     has_maturity = db.execute("SELECT 1 FROM sqlite_schema WHERE name='label_maturity'").fetchone()
@@ -16,6 +16,6 @@ def create_price_views(db, horizons):
              WHEN end_{h} IS NULL THEN {missing_window_status('daily_samples.day', h) if has_maturity else "'window_end_unavailable'"}
              WHEN return_{h} IS NULL THEN 'window_close_unavailable'
              ELSE 'eligible' END AS status
-        FROM daily_samples WHERE can_open_position""" for h in horizons]
+        FROM daily_samples WHERE {'1' if full_tracking else 'can_open_position'}""" for h in horizons]
     db.execute("CREATE VIEW price_candidates AS " + " UNION ALL ".join(queries))
     db.execute("CREATE VIEW price_samples AS SELECT * FROM price_candidates WHERE status='eligible'")

@@ -97,7 +97,9 @@ if __name__ == "__main__":
     symbols = sorted(set(CODES))
     with collection_lock(root, "eastmoney"), collection_runtime(8) as runtime:
         failures = 0
-        for result in runtime.map_completed(fetch, symbols):
+        for completed, result in enumerate(runtime.map_completed(fetch, symbols), 1):
+            if SETTINGS.get("managed_request"):
+                print(f"DATASET_PROGRESS {completed} {len(symbols)} {failures + int(result is not None and len(result) == 3)}", flush=True)
             if result is None:
                 continue
             failures += len(result) == 3

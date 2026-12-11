@@ -40,6 +40,9 @@ def main():
     if not indices:
         raise ValueError("观察区间没有已知交易日")
     fixed = SETTINGS.get("fixed_pool", False)
+    full_tracking = SETTINGS.get("tracking_scope") == "full"
+    listing_path = ROOT / "baostock-listing.json"
+    listing = {row["code"]: row for row in json.loads(listing_path.read_bytes())} if listing_path.is_file() else {}
     if HOLDOUT_START and not (fixed or SETTINGS.get("per_window_training")) and indices[-1] + max(HORIZONS) >= len(calendar):
         raise ValueError("历史指数配置缺少完整的标签日历")
     intervals = defaultdict(list)
@@ -49,6 +52,9 @@ def main():
                 not row["end_date"] or row["end_date"] > calendar[indices[0]]
             ):
                 intervals[row["code"]].append((row["start_date"], row["end_date"]))
+    if full_tracking:
+        for code in SETTINGS.get("symbols", ()):
+            intervals.setdefault(code, [])
     target = ROOT / DATABASE
     scratch = target.with_suffix(".part")
     counters = defaultdict(Counter)
@@ -66,15 +72,19 @@ def main():
         for code, windows in sorted(intervals.items()):
             market = "sh" if code.startswith("6") else "sz"
             history = bars(f"{market}.{code}")
-            first_entry = min(start for start, _ in windows)
+            first_entry = min((start for start, _ in windows), default=SETTINGS["start"])
+            security = listing.get(f"{market}.{code}", {})
             samples = []
             for i in indices:
                 day = calendar[i]
-                if day < first_entry:
+                if not full_tracking and day < first_entry:
+                    continue
+                if full_tracking and (day < (security.get("ipoDate") or SETTINGS["start"])
+                                      or (security.get("outDate") and day >= security["outDate"])):
                     continue
                 member = any(start <= day and (not end or day < end) for start,end in windows)
                 # 调出后留出持仓评估行，具体是否仍持仓由回放判断。
-                if not member and (fixed or day not in history):
+                if not full_tracking and not member and (fixed or day not in history):
                     continue
                 today = history.get(day)
                 start = calendar[i+1] if i+1 < len(calendar) else None
@@ -99,7 +109,7 @@ def main():
                         summary["label_middle_development_eligible"] += day < HOLDOUT_START and labels[3] is not None and labels[2] < HOLDOUT_START
             marks = ", ".join("?" for _ in range(8 + bool(HOLDOUT_START) + 2 * len(HORIZONS)))
             db.executemany(f"INSERT INTO daily_samples VALUES({marks})", samples)
-        write_label_maturity(db, calendar, sessions, cutoff, verified_through, HORIZONS)
+        write_label_maturity(db, calendar, sessions, cutoff, verified_through, HORIZONS, full_tracking=full_tracking)
         composition = dict(db.execute("SELECT day,SUM(can_open_position) FROM daily_samples GROUP BY day"))
         if not fixed:
             assert len(composition)==len(indices)

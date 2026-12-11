@@ -26,6 +26,8 @@ def render_dataset(entry, directory, page):
     database = (directory / entry["database"]).resolve()
     manifest_path = (directory / entry["manifest"]).resolve()
     manifest = json.loads(manifest_path.read_bytes())
+    if manifest.get("managed_request"):
+        return render_managed_dataset(entry, database, manifest_path, manifest, page)
     snapshot = database.parent
     settings = manifest["settings"]
     membership_path = snapshot / INDEX_EVIDENCE
@@ -141,6 +143,58 @@ def render_dataset(entry, directory, page):
 {evidence_links}
 
 重建这份数据集时，先看 [构建数据](../../README.md#构建数据)。发布和复现命令见 [进阶操作](../../README.md#进阶操作)。
+"""
+
+
+def render_managed_dataset(entry, database, manifest_path, manifest, page):
+    settings = manifest["settings"]
+    snapshot = database.parent
+    selection = json.loads((snapshot / "selection.json").read_bytes())
+    request = manifest["request"]
+    modes = {"historical": "历史成分并集", "current": "当前成分固定池", "file": "自选股票池"}
+    kind = "行情数据集" if manifest["kind"] == "prices" else "综合数据集"
+    name = selection.get("name") or request.get("index") or "自选股票池"
+    title = f"{name} {kind}"
+    table = "price_observations" if manifest["kind"] == "prices" else "daily_samples"
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+        first, last, sessions, stocks, rows = db.execute(
+            f"SELECT min(day),max(day),count(DISTINCT day),count(DISTINCT code),count(*) FROM {table}"
+        ).fetchone()
+    quality = (f"用户已接受 {manifest['gap_count']:,} 项具体数据缺口，清单随快照保存。"
+               if manifest["status"] == "ready_with_gaps" else "已通过该类型的交付核验。")
+    links = [("构建清单", manifest_path), ("构建配置", snapshot / "build-config.json"),
+             ("股票选择与来源", snapshot / "selection.json"), ("数据与文件摘要", snapshot / "sources.json"),
+             ("交付审计", snapshot / RELEASE_AUDIT), ("完整缺口", snapshot / "data-gaps.csv")]
+    if (snapshot / "accepted-gaps.json").is_file():
+        links.append(("缺口接受记录", snapshot / "accepted-gaps.json"))
+    references = " · ".join(markdown_link(label, path, page) for label, path in links)
+    horizons = manifest.get("training_rows_by_horizon", {})
+    samples = "\n".join(f"| {h} | {horizons.get(str(h), horizons.get(h, 0)):,} |" for h in settings["horizons"])
+    labels = (f"\n## 各期限可用样本\n\n| 预测期限（交易日） | 样本数 |\n|---|---|\n{samples}\n"
+              if settings["horizons"] else "")
+    return title, f"""<!-- 由 dataset.py docs 生成。 -->
+
+# {title}
+
+| 项目 | 覆盖范围 |
+|---|---|
+| 数据集标识 | `{entry['index']}` |
+| 版本 | `{manifest['version']}` |
+| 股票范围 | {modes[request['mode']]}，选取 {len(settings['symbols']):,} 只股票 |
+| 请求观察期 | {settings['start']} 至 {settings['end']} |
+| 实际观察日 | {first or '—'} 至 {last or '—'}，共 {sessions:,} 个交易日 |
+| 实际观察记录 | {stocks:,} 只股票，{rows:,} 条逐日记录 |
+| SQLite | {markdown_link('数据库', database, page)} |
+
+所选股票按整个观察期追踪，实际覆盖取决于上市存续情况和数据状态。成员标记供后续筛选。
+
+{quality}
+{labels}
+## 核验与使用
+
+{references}
+
+读取、构建和导出方式见 [README](../../README.md)。
 """
 
 
