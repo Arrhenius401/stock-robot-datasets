@@ -5,7 +5,7 @@ from datetime import date
 
 import pytest
 
-from pipeline.dataset_release import AUDIT_NAME, fingerprint, publish
+from pipeline.dataset_release import AUDIT_NAME, fingerprint, new_range_gaps, publish
 from pipeline.label_maturity import (
     calendar_document,
     label_calendar,
@@ -55,7 +55,12 @@ def make_candidate(directory, volume, *, ready=True, identity=None):
             INSERT INTO daily_samples VALUES ('000001', '2025-01-02', 1);
             CREATE TABLE observation_facts (code,day,volume,PRIMARY KEY(code,day));
             CREATE TABLE label_maturity (day,horizon,status,expected_end_day,PRIMARY KEY(day,horizon));
-            CREATE TABLE daily_data_exclusions (code,day,field,status);
+            CREATE TABLE daily_data_exclusions (code,day,field,status,requested_day);
+            CREATE VIEW daily_model_eligibility AS
+                SELECT *, day AS next_open_date, 1 AS next_open, 1 AS signal_close,
+                       1 AS financial, 1 AS technical, 1 AS valuation, 1 AS final,
+                       'ok' AS signal, 0 AS dividend_yield, day AS end_20, 0.1 AS return_20
+                FROM daily_samples;
             CREATE VIEW training_candidates AS
                 SELECT code,day,20 AS horizon,day AS end_day,0.1 AS stock_return,'eligible' AS status
                 FROM daily_samples;
@@ -100,6 +105,25 @@ def test_release_gates_preserve_current_snapshot_and_compare_includes_observatio
     eligible = make_candidate(tmp_path / "eligible", 100)
     assert publish(catalog, "test", eligible)["database_sha256"] == fingerprint(eligible)
     assert json.loads(catalog.read_bytes())["datasets"][0]["database"] == "eligible/training.sqlite"
+
+
+def test_pending_label_and_suspension_do_not_hide_missing_fields(tmp_path):
+    candidate = make_candidate(tmp_path / "candidate", 100)
+    with closing(sqlite3.connect(candidate)) as db, db:
+        db.executescript("""
+            DROP VIEW daily_model_eligibility;
+            CREATE VIEW daily_model_eligibility AS
+                SELECT *, '2025-01-03' AS next_open_date, NULL AS next_open, 1 AS signal_close,
+                       NULL AS financial, 1 AS technical, 1 AS valuation, 1 AS final,
+                       'ok' AS signal, 0 AS dividend_yield, NULL AS end_20, NULL AS return_20
+                FROM daily_samples;
+            INSERT INTO label_maturity VALUES ('2025-01-02',20,'pending_maturity','2025-02-03');
+            INSERT INTO daily_data_exclusions VALUES ('000001','2025-01-02','next_open','suspended','2025-01-03');
+        """)
+    assert new_range_gaps(candidate) == [{
+        "code": "000001", "day": "2025-01-02", "horizon": None,
+        "field": "financial", "reason": "unexplained_missing",
+    }]
 
 
 def test_first_release_uses_index_from_dataset_registry(tmp_path, monkeypatch):

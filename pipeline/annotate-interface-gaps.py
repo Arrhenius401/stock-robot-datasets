@@ -47,7 +47,7 @@ def collect_price_issues(db):
     }
     for row in db.execute("""
         SELECT * FROM daily_model_eligibility
-        WHERE model_status IN ('missing_label', 'signal_close_unavailable')
+        WHERE can_open_position AND (signal_close IS NULL OR next_open IS NULL OR missing_labels)
         ORDER BY code, day
     """):
         code, day = row["code"], row["day"]
@@ -55,9 +55,9 @@ def collect_price_issues(db):
         endpoints = []
         if row["signal_close"] is None:
             endpoints.append(("signal_close", day, "close"))
+        if row["next_open"] is None:
+            endpoints.append(("next_open", row["next_open_date"], "open"))
         if row["missing_labels"]:
-            if row["next_open"] is None:
-                endpoints.append(("next_open", row["next_open_date"], "open"))
             endpoints.extend(
                 (f"exit_close_{horizon}", row[f"end_{horizon}"], "close")
                 for horizon in HORIZONS
@@ -119,7 +119,7 @@ def collect_valuation_issues(db):
     for row in db.execute("""
         SELECT code, day, pe_ttm, pb_mrq, financial, technical, dividend_yield
         FROM daily_model_eligibility
-        WHERE model_status='missing_score'
+        WHERE can_open_position AND valuation IS NULL
         ORDER BY code, day
     """):
         code, day = row["code"], row["day"]
