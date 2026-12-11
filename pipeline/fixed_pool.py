@@ -42,6 +42,7 @@ def prepare_pool(cache, work, filename, settings):
         for code, security in sorted(selected.items()):
             writer.writerow((code, security["ipoDate"], security["outDate"]))
     for name in ("baostock-listing.json", "sw-industry-coverage.json", "template-evidence.json",
+                 "trading-calendar.json", "label-calendar.json", "label-cutoff.json",
                  "eastmoney-announced-annual-roe.json", "financial-evidence.json"):
         source = cache / name
         if source.is_file():

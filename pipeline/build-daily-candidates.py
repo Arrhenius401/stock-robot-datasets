@@ -1,5 +1,6 @@
 import csv
 import json
+import os
 import sqlite3
 from collections import Counter, defaultdict
 from contextlib import closing
@@ -30,7 +31,11 @@ def price(bar, key):
     return None
 
 def main():
-    calendar, sessions, cutoff, verified_through = label_calendar(ROOT, bars(BENCHMARK), SETTINGS["quote_end"])
+    benchmark = bars(BENCHMARK)
+    calendar, sessions, cutoff, verified_through = label_calendar(
+        ROOT, benchmark, SETTINGS["quote_end"], quote_start=SETTINGS["quote_start"],
+        allow_legacy=os.environ.get("DATASET_LEGACY_CALENDAR") == "1",
+    )
     indices = [i for i, day in enumerate(calendar) if SETTINGS["start"] <= day <= SETTINGS["end"]]
     if not indices:
         raise ValueError("观察区间没有已知交易日")
@@ -114,7 +119,9 @@ def main():
         total, members = db.execute("SELECT COUNT(*),SUM(can_open_position) FROM daily_samples").fetchone()
     scratch.replace(target)
     manifest = dict(trading_days=len(indices), unique_codes=len(intervals), rows=total, member_rows=members,
-                    quote_cutoff=cutoff.isoformat(), last_observed_quote=calendar[-1],
+                    quote_cutoff=cutoff.isoformat(),
+                    last_observed_quote=max(day for day in benchmark if day <= cutoff.isoformat()),
+                    missing_benchmark_sessions=[day for day in calendar if day not in benchmark],
                     member_count_anomalies=anomalies, missing_daily_files=sorted(code for code in intervals
                         if not (ROOT/"daily"/f"{'sh' if code.startswith('6') else 'sz'}.{code}.json").exists()),
                     counts=counters, label_basis="个股不复权价格收益率（下一交易日开盘至第 N 个交易日收盘）",

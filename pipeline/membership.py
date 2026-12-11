@@ -10,8 +10,10 @@ from itertools import groupby
 
 if __package__:
     from .dataset_layout import evidence_file, index_identity, membership_file
+    from .label_maturity import TRADING_CALENDAR, independent_calendar
 else:
     from dataset_layout import evidence_file, index_identity, membership_file
+    from label_maturity import TRADING_CALENDAR, independent_calendar
 
 def stock_code(code):
     if not isinstance(code, str) or not re.fullmatch(r"(?:6[0-9]|00|30)[0-9]{4}", code):
@@ -169,12 +171,18 @@ def audit_frozen_membership(db, root, settings):
     evidence = json.loads(evidence_file(root, settings).read_bytes())
     if evidence["index"] != index_identity(settings):
         raise ValueError("指数代码与成分来源清单不一致")
-    benchmark = (root / "daily" / (settings["benchmark"] + ".json")).read_bytes()
-    days = calendar_days(benchmark, settings["start"], settings["end"])
+    independent = root / TRADING_CALENDAR
+    start, end = settings["start"], settings["end"]
+    if independent.is_file():
+        sessions, _ = independent_calendar(independent, date.fromisoformat(start), date.fromisoformat(end))
+        days = [day for day in sessions if start <= day <= end]
+    else:
+        benchmark = (root / "daily" / (settings["benchmark"] + ".json")).read_bytes()
+        days = calendar_days(benchmark, start, end)
     if not days:
         raise ValueError("基准行情没有可核对的交易日")
     if days != [day for day in evidence["trading_days"] if settings["start"] <= day <= settings["end"]]:
-        raise ValueError("建库基准日历与导出时核验的交易日不一致")
+        raise ValueError("建库交易日历与成分清单记录的交易日不一致")
     lower, upper = evidence["coverage"]
     if not lower <= settings["start"] <= settings["end"] <= upper:
         raise ValueError("观察区间超出成分证据覆盖范围")

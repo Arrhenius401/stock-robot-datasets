@@ -8,8 +8,17 @@ from types import SimpleNamespace
 import baostock as bs
 from baostock.common import contants, context
 from baostock.util import socketutil
-
-from collection_cache import DAY, SourceRequests, collection_lock, known_ranges, market_day, missing_ranges, publish
+from collection_cache import (
+    DAY,
+    SourceRequests,
+    atomic_json,
+    collection_lock,
+    known_ranges,
+    market_day,
+    missing_ranges,
+    publish,
+)
+from label_maturity import TRADING_CALENDAR, calendar_document, independent_calendar
 from quote_retry import EofAwareSocket, RetryableQuoteError, query_with_retry
 from settings import BENCHMARK, CODES, REFRESH, ROOT, SETTINGS
 
@@ -68,6 +77,41 @@ def query(code, fields, start, end, requests):
         return rows
 
 
+def collect_calendar(first, last):
+    path = ROOT / TRADING_CALENDAR
+    if path.is_file() and not REFRESH:
+        try:
+            independent_calendar(path, first, last)
+        except ValueError as error:
+            print(f"重新采集交易日历：{error}", flush=True)
+        else:
+            return
+
+    def read_chunk(start, end):
+        result = bs.query_trade_dates(start.isoformat(), end.isoformat())
+        check_result(result)
+        rows = []
+        while result.error_code == "0" and result.next():
+            rows.append(result.get_row_data())
+        check_result(result)
+        return rows
+
+    rows = []
+    try:
+        for start, end in query_chunks([(first, last)]):
+            def fetch(start=start, end=end):
+                if getattr(context, "default_socket", None) is None:
+                    check_result(bs.login())
+                return read_chunk(start, end)
+
+            rows.extend(query_with_retry(fetch, reconnect))
+        document = calendar_document(rows, first, last, "BaoStock query_trade_dates")
+        atomic_json(path, document)
+    finally:
+        if getattr(context, "default_socket", None) is not None:
+            bs.logout()
+
+
 def main(start, step):
     out = ROOT / "daily"
     out.mkdir(exist_ok=True)
@@ -76,6 +120,8 @@ def main(start, step):
     first = date.fromisoformat(SETTINGS["quote_start"])
     today = market_day()
     last = min(today, date.fromisoformat(SETTINGS["quote_end"]))
+    if start == 0:
+        collect_calendar(first, date.fromisoformat(SETTINGS["quote_end"]))
     requests = SourceRequests(0)
     logged_in = False
     failures = []
@@ -142,4 +188,7 @@ if __name__ == "__main__":
     # SDK 只通过本模块引用创建连接，此处不修改进程中其他库的 socket。
     socketutil.socket = SimpleNamespace(socket=EofAwareSocket, AF_INET=socket.AF_INET, SOCK_STREAM=socket.SOCK_STREAM)
     with collection_lock(ROOT, "baostock"):
-        raise SystemExit(main(*map(int, sys.argv[1:])))
+        if sys.argv[1:] == ["--calendar-only"]:
+            collect_calendar(date.fromisoformat(SETTINGS["quote_start"]), date.fromisoformat(SETTINGS["quote_end"]))
+        else:
+            raise SystemExit(main(*map(int, sys.argv[1:])))

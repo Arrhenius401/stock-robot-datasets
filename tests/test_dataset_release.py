@@ -6,7 +6,11 @@ from datetime import date
 import pytest
 
 from pipeline.dataset_release import AUDIT_NAME, fingerprint, publish
-from pipeline.label_maturity import label_calendar, write_label_maturity
+from pipeline.label_maturity import (
+    calendar_document,
+    label_calendar,
+    write_label_maturity,
+)
 from pipeline.snapshot_comparison import compare
 
 
@@ -26,6 +30,20 @@ def test_label_calendar_distinguishes_missing_quotes_and_pending_maturity(tmp_pa
             ("pending_maturity", "2026-12-08"),
         ]
     assert cutoff == date(2026, 12, 7)
+
+
+def test_independent_calendar_keeps_an_open_day_without_benchmark_prices(tmp_path):
+    start, end = date(2026, 12, 7), date(2026, 12, 9)
+    quotes = ["2026-12-07", "2026-12-09"]
+    with pytest.raises(ValueError, match="不完整"):
+        calendar_document([(day, "1") for day in quotes], start, end, "fixture")
+    calendar = calendar_document(
+        [("2026-12-07", "1"), ("2026-12-08", "1"), ("2026-12-09", "1")],
+        start, end, "fixture",
+    )
+    (tmp_path / "trading-calendar.json").write_text(json.dumps(calendar))
+    days, *_ = label_calendar(tmp_path, quotes, end.isoformat(), allow_legacy=False)
+    assert days == ["2026-12-07", "2026-12-08", "2026-12-09"]
 
 
 def make_candidate(directory, volume, *, ready=True, identity=None):

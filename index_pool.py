@@ -10,6 +10,7 @@ from datetime import date
 from pathlib import Path
 
 from pipeline.dataset_layout import registry
+from pipeline.label_maturity import TRADING_CALENDAR, independent_calendar
 from pipeline.membership import (
     calendar_days,
     intervals_for,
@@ -66,7 +67,7 @@ def main():
     inputs.add_argument("--membership-file", type=Path, help="导入历史成分区间 CSV")
     inputs.add_argument("--sina-universe", type=Path, help="按清单逐股查询新浪历史成分")
     parser.add_argument("--evidence", type=Path, help="覆盖区间、预期规模和独立名单 JSON")
-    parser.add_argument("--calendar", type=Path, help="核对成分日期用的日线 JSON")
+    parser.add_argument("--calendar", type=Path, help="核对成分日期用的独立日历 JSON，兼容旧日线 JSON")
     args = parser.parse_args()
     start, end = args.start.isoformat(), args.end.isoformat()
     if args.start > args.end or args.end > date.today():
@@ -83,9 +84,16 @@ def main():
                 raise ValueError(f"证据覆盖 {lower} 至 {upper}，请求 {start} 至 {end}")
             if not any(start <= check["day"] <= end for check in evidence.get("checks", [])):
                 raise ValueError("请求的区间缺少独立名单核对")
-            calendar = args.calendar or args.cache / "daily" / (registry()["default_calendar"] + ".json")
+            default_calendar = args.cache / TRADING_CALENDAR
+            if not default_calendar.is_file():
+                default_calendar = args.cache / "daily" / (registry()["default_calendar"] + ".json")
+            calendar = args.calendar or default_calendar
             calendar_raw = calendar.read_bytes()
-            days = calendar_days(calendar_raw, start, end)
+            if "trading_days" in json.loads(calendar_raw):
+                sessions, _ = independent_calendar(calendar, args.start, args.end)
+                days = [day for day in sessions if start <= day <= end]
+            else:
+                days = calendar_days(calendar_raw, start, end)
             if not days:
                 raise ValueError("请求的区间缺少交易日")
         if args.membership_file:

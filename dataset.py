@@ -226,7 +226,8 @@ def stage_input(cache, work, settings, pool_input=None):
         "baostock-listing.json", "sw-industry-coverage.json", "eastmoney-announced-annual-roe.json",
         "financial-evidence.json", "corporate-actions.json", "verified-prelisting-dividends.json",
         "data-gap-evidence.json", "data-gap-repair-audit.json",
-        "label-calendar.json", "label-cutoff.json", settings.get("historical_scoring_template"),
+        "trading-calendar.json", "label-calendar.json", "label-cutoff.json",
+        settings.get("historical_scoring_template"),
         settings.get("negative_valuation_proofs"),
     }
     for name in sorted(file_names - {None}):
@@ -286,7 +287,7 @@ def copy_verified_inputs(base, work, inputs):
 def main():
     definitions = registry()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["base", "score", "build", "reproduce", "compare", "collect", "collect-membership", "publish", "docs"])
+    parser.add_argument("action", choices=["base", "score", "build", "reproduce", "compare", "collect", "collect-calendar", "collect-membership", "publish", "docs"])
     parser.add_argument("--catalog", type=Path, help="publish 或 docs 使用的快照目录 JSON")
     parser.add_argument("--dataset", help="选择数据集的当前配置或发布目标")
     parser.add_argument("--candidate", type=Path, help="publish 使用的候选 SQLite 文件")
@@ -413,6 +414,11 @@ def main():
                PYTHONPATH=os.pathsep.join((str(model), str(ROOT / "pipeline"), str(LOCAL / "vendor"))),
                PYTHONDONTWRITEBYTECODE="1", STOCK_ROBOT_INTERFACE_DATASET="1")
     env.pop("STOCK_ROBOT_RESCORE_CODES", None)
+    env["DATASET_LEGACY_CALENDAR"] = "1" if args.action == "reproduce" else "0"
+    if args.action == "collect-calendar":
+        env.update(DATASET_WORK=str(cache), DATASET_REFRESH="1" if args.refresh else "0")
+        run("fetch-daily.py", env, "--calendar-only")
+        return 0
     if args.action == "collect-membership":
         if not args.date:
             parser.error("collect-membership 至少需要一个 --date")

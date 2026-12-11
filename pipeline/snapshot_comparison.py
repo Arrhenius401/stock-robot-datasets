@@ -131,6 +131,11 @@ def coverage_regressions(baseline, candidate):
             status = f"c.{first} IS NULL"
             if name == "daily_samples":
                 status += " OR (p.can_open_position = 1 AND c.can_open_position IS NOT 1)"
+                for position, column in enumerate(lost):
+                    if column == "next_open_date" or column.startswith("end_"):
+                        lost_flags[position] = (
+                            f"(p.{quote(column)} IS NOT NULL AND c.{quote(column)} IS NOT p.{quote(column)})"
+                        )
             where = " OR ".join([status, *lost_flags])
             select = ", ".join([key, f"(c.{first} IS NULL)", *lost_flags])
             query = f"""
