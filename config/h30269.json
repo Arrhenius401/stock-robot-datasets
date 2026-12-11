@@ -1,0 +1,27 @@
+{
+  "start": "2013-12-19",
+  "end": "2025-12-31",
+  "quote_start": "2012-01-01",
+  "quote_end": "2026-12-04",
+  "financial_start": "2010-01-01",
+  "benchmark": "sh.000300",
+  "membership": "csi300_membership_intervals.csv",
+  "horizons": [
+    20,
+    40,
+    60,
+    120,
+    250
+  ],
+  "thresholds": {
+    "attack": 7,
+    "watch": 4
+  },
+  "reference_hs300": false,
+  "historical_scoring_template": "template-evidence.json",
+  "use_disclosed_roe_status": true,
+  "financial_version_policy": "interface_disclosed",
+  "listing_history_scoring": true,
+  "per_window_training": true,
+  "index_membership": "H30269.XSHG"
+}

@@ -1,0 +1,82 @@
+import json
+import sqlite3
+from contextlib import closing
+from datetime import date
+
+import pytest
+
+from pipeline.dataset_release import AUDIT_NAME, fingerprint, publish
+from pipeline.label_maturity import label_calendar, write_label_maturity
+from pipeline.snapshot_comparison import compare
+
+
+def test_label_calendar_distinguishes_missing_quotes_and_pending_maturity(tmp_path):
+    (tmp_path / "label-calendar.json").write_text(json.dumps({
+        "verified_from": "2026-12-01", "verified_through": "2026-12-10", "weekday_closures": [],
+    }))
+    calendar = ["2026-12-03", "2026-12-04", "2026-12-08"]
+    observed, sessions, cutoff, verified = label_calendar(tmp_path, calendar, "2026-12-07")
+    assert observed == calendar[:2]
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE daily_samples (day, can_open_position)")
+        db.execute("INSERT INTO daily_samples VALUES ('2026-12-04', 1)")
+        write_label_maturity(db, observed, sessions, cutoff, verified, [1, 2])
+        assert db.execute("SELECT status, expected_end_day FROM label_maturity ORDER BY horizon").fetchall() == [
+            ("matured_quote_missing", "2026-12-07"),
+            ("pending_maturity", "2026-12-08"),
+        ]
+    assert cutoff == date(2026, 12, 7)
+
+
+def make_candidate(directory, volume, *, ready=True):
+    directory.mkdir()
+    db_path = directory / "training.sqlite"
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.executescript("""
+            CREATE TABLE daily_samples (code, day, can_open_position, PRIMARY KEY(code,day));
+            INSERT INTO daily_samples VALUES ('000001', '2025-01-02', 1);
+            CREATE TABLE observation_facts (code,day,volume,PRIMARY KEY(code,day));
+            CREATE TABLE label_maturity (day,horizon,status,expected_end_day,PRIMARY KEY(day,horizon));
+            CREATE TABLE daily_data_exclusions (code,day,field,status);
+            CREATE VIEW training_candidates AS
+                SELECT code,day,20 AS horizon,day AS end_day,0.1 AS stock_return,'eligible' AS status
+                FROM daily_samples;
+            CREATE VIEW training_samples AS SELECT * FROM training_candidates;
+        """)
+        db.execute("INSERT INTO observation_facts VALUES ('000001','2025-01-02',?)", (volume,))
+    sources = directory / "sources.json"
+    sources.write_text(json.dumps({"inputs": {}, "model_files": {}}))
+    audit = directory / AUDIT_NAME
+    audit.write_text(json.dumps({"release_ready": ready, "release_blockers": []}))
+    (directory / "manifest.json").write_text(json.dumps({
+        "settings": {"benchmark": "test", "start": "2025-01-01", "end": "2025-01-02",
+                     "quote_end": "2025-06-01", "horizons": [20]},
+        "database_sha256": fingerprint(db_path),
+        "release_audit_sha256": fingerprint(audit),
+        "source_manifest_sha256": fingerprint(sources),
+        "training_rows_by_horizon": {"20": 1},
+    }))
+    return db_path
+
+
+def test_release_gates_preserve_current_snapshot_and_compare_includes_observation_facts(tmp_path):
+    previous = make_candidate(tmp_path / "previous", 100)
+    catalog = tmp_path / "catalog.json"
+    catalog.write_text(json.dumps({"datasets": [{
+        "index": "test", "start": "2025-01-01", "end": "2025-01-02", "horizons": [20],
+        "database": "previous/training.sqlite", "manifest": "previous/manifest.json",
+    }]}))
+    before = catalog.read_bytes()
+
+    missing = make_candidate(tmp_path / "missing", None)
+    assert compare(previous, missing)["observation_facts"]["differences"] == 1
+    with pytest.raises(ValueError, match="000001.*volume"):
+        publish(catalog, "test", missing)
+    blocked = make_candidate(tmp_path / "blocked", 100, ready=False)
+    with pytest.raises(ValueError, match="发布审计未通过"):
+        publish(catalog, "test", blocked)
+    assert catalog.read_bytes() == before
+
+    eligible = make_candidate(tmp_path / "eligible", 100)
+    assert publish(catalog, "test", eligible)["database_sha256"] == fingerprint(eligible)
+    assert json.loads(catalog.read_bytes())["datasets"][0]["database"] == "eligible/training.sqlite"

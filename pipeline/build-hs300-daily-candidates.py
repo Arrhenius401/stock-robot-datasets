@@ -3,10 +3,10 @@ import json
 import sqlite3
 from collections import Counter, defaultdict
 from contextlib import closing
-from pathlib import Path
 
-from settings import ROOT
-from settings import BENCHMARK, HOLDOUT_START, HORIZONS, SETTINGS
+from label_maturity import label_calendar, write_label_maturity
+from settings import BENCHMARK, HOLDOUT_START, HORIZONS, ROOT, SETTINGS
+
 
 def bars(code):
     path = ROOT / "daily" / f"{code}.json"
@@ -23,7 +23,7 @@ def price(bar, key):
     return None
 
 def main():
-    calendar = sorted(bars(BENCHMARK))
+    calendar, sessions, cutoff, verified_through = label_calendar(ROOT, bars(BENCHMARK), SETTINGS["quote_end"])
     indices = [i for i, day in enumerate(calendar) if SETTINGS["start"] <= day <= SETTINGS["end"]]
     if not indices:
         raise ValueError("观察区间没有已知交易日")
@@ -87,6 +87,7 @@ def main():
                         summary["label_middle_development_eligible"] += day < HOLDOUT_START and labels[3] is not None and labels[2] < HOLDOUT_START
             marks = ", ".join("?" for _ in range(8 + bool(HOLDOUT_START) + 2 * len(HORIZONS)))
             db.executemany(f"INSERT INTO daily_samples VALUES({marks})", samples)
+        write_label_maturity(db, calendar, sessions, cutoff, verified_through, HORIZONS)
         composition = dict(db.execute("SELECT day,SUM(can_open_position) FROM daily_samples GROUP BY day"))
         if not fixed:
             assert len(composition)==len(indices)
@@ -99,6 +100,7 @@ def main():
         total, members = db.execute("SELECT COUNT(*),SUM(can_open_position) FROM daily_samples").fetchone()
     scratch.replace(target)
     manifest = dict(trading_days=len(indices), unique_codes=len(intervals), rows=total, member_rows=members,
+                    quote_cutoff=cutoff.isoformat(), last_observed_quote=calendar[-1],
                     member_count_anomalies=anomalies, missing_daily_files=sorted(code for code in intervals
                         if not (ROOT/"daily"/f"{'sh' if code.startswith('6') else 'sz'}.{code}.json").exists()),
                     counts=counters, label_basis="个股不复权价格收益率（下一交易日开盘至第 N 个交易日收盘）",

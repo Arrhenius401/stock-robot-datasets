@@ -1,85 +1,49 @@
-"""沪深 300 数据集的采集、离线构建与复现检查入口。"""
+"""训练数据集的采集、构建、核验与发布入口。"""
 
 import argparse
 import csv
 import hashlib
 import json
-from importlib import metadata
 import os
 import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
-from time import perf_counter
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
-from multiprocessing import get_context
-
-from pipeline.concurrency import balanced_batches, initialize_worker, score_batch, score_budget
-from pipeline.score_tables import create_score_tables
 from contextlib import closing
 from datetime import date
-from itertools import zip_longest
+from importlib import metadata
+from multiprocessing import get_context
 from pathlib import Path
+from time import perf_counter
 
-from pipeline.fixed_pool import fixed_settings, prepare_pool, supplement_industry
-from pipeline.data_gap_repair import repair_industry_history, repair_industry_names, repair_snapshot
+from pipeline.concurrency import (
+    balanced_batches,
+    initialize_worker,
+    score_batch,
+    score_budget,
+)
+from pipeline.data_gap_repair import (
+    repair_industry_history,
+    repair_industry_names,
+    repair_snapshot,
+)
 from pipeline.dataset_docs import generate_docs
+from pipeline.dataset_release import fingerprint, publish
+from pipeline.fixed_pool import fixed_settings, prepare_pool, supplement_industry
 from pipeline.membership import read_membership
 from pipeline.price_samples import create_price_views
+from pipeline.score_tables import create_score_tables
+from pipeline.snapshot_comparison import compare, read_db
 
 ROOT = Path(__file__).resolve().parent
 LOCAL = ROOT / "local"
 DB_NAME = "hs300-daily-interface-candidates.sqlite"
 STAGES = (
-    "build-hs300-daily-candidates.py", "build-interface-financial.py",
+    "build-hs300-daily-candidates.py", "build-base.py", "build-interface-financial.py",
     "audit-daily-release.py", "annotate-interface-gaps.py",
 )
-TABLES = {
-    "daily_samples": "code,day",
-    "daily_financial_catalog": "code,day",
-    "verified_daily_financial": "code,day",
-    "daily_model_eligibility": "code,day",
-    "daily_data_exclusions": "code,day,field,instrument",
-    "verified_daily_scores": "code,day",
-    "interface_financial_days": "code,day",
-    "interface_financial_snapshots": "id",
-}
-
-
-def read_db(path):
-    return sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
-
-
-def compare(baseline, output):
-    result = {}
-    with closing(read_db(baseline)) as expected, closing(read_db(output)) as actual:
-        tables = dict(TABLES)
-        if any(db.execute("SELECT 1 FROM sqlite_schema WHERE name='training_candidates'").fetchone()
-               for db in (expected, actual)):
-            tables["training_candidates"] = "code,day,horizon"
-            tables["training_samples"] = "code,day,horizon"
-        for table, order in tables.items():
-            query = f"SELECT * FROM {table} ORDER BY {order}"
-            left, right = expected.execute(query), actual.execute(query)
-            if left.description != right.description:
-                raise ValueError(f"{table} 列定义不同")
-            count, differences, examples = 0, 0, []
-            for a, b in zip_longest(left, right):
-                count += 1
-                if a != b:
-                    differences += 1
-                    if len(examples) < 3:
-                        examples.append({"baseline": a, "rebuilt": b})
-            result[table] = {"rows": count, "differences": differences, "examples": examples}
-    return result
-
-
-def fingerprint(path):
-    with path.open("rb") as content:
-        return hashlib.file_digest(content, "sha256").hexdigest()
-
-
 def folder_manifest(root):
     manifest = {}
     links = {}
@@ -214,7 +178,7 @@ def stage_input(cache, work, settings, pool_input=None):
     if work.is_relative_to(cache):
         raise ValueError("构建输出目录不能位于输入缓存中")
     internal = cache.parent == work
-    stats = dict(copied_files=0, copied_bytes=0, linked_files=0, linked_bytes=0)
+    stats = {"copied_files": 0, "copied_bytes": 0, "linked_files": 0, "linked_bytes": 0}
 
     def stage_file(source, destination):
         size = Path(source).stat().st_size
@@ -232,13 +196,32 @@ def stage_input(cache, work, settings, pool_input=None):
         stats["copied_files"] += 1
         stats["copied_bytes"] += size
 
-    for source in cache.iterdir():
-        if source.name == ".collection-locks":
-            continue
-        if source.is_file():
-            stage_file(source, work / source.name)
-        elif source.is_dir():
-            shutil.copytree(source, work / source.name, copy_function=stage_file)
+    market_codes = required_codes(cache, settings, pool_input)
+    security_codes = [code.split(".")[1] for code in market_codes]
+    for directory, names in (
+        ("daily", [settings["benchmark"], *market_codes]),
+        ("eastmoney-financial-snapshots", security_codes),
+        ("dividends-by-issuer", security_codes),
+    ):
+        for code in names:
+            for parent in (Path(directory), Path(directory) / ".coverage"):
+                relative = parent / f"{code}.json"
+                if (cache / relative).is_file():
+                    (work / parent).mkdir(parents=True, exist_ok=True)
+                    stage_file(cache / relative, work / relative)
+    file_names = {
+        "baostock-listing.json", "sw-industry-coverage.json", "eastmoney-announced-annual-roe.json",
+        "financial-evidence.json", "corporate-actions.json", "verified-prelisting-dividends.json",
+        "data-gap-evidence.json", "data-gap-repair-audit.json", "csi300-reconstruction-validation.json",
+        "index-membership-manifest.json", "label-calendar.json", "label-cutoff.json",
+        settings["membership"], settings.get("historical_scoring_template"),
+        settings.get("negative_valuation_proofs"),
+    }
+    for name in sorted(file_names - {None}):
+        if Path(name).name != name:
+            raise ValueError(f"输入文件须位于缓存根目录：{name}")
+        if (cache / name).is_file():
+            stage_file(cache / name, work / name)
     stage_financial_evidence(work)
     if not (work / "corporate-actions.json").exists():
         shutil.copy2(ROOT / "config/corporate-actions.json", work / "corporate-actions.json")
@@ -255,7 +238,7 @@ def stage_input(cache, work, settings, pool_input=None):
 
 
 def copy_verified_inputs(base, work, inputs):
-    """并发复制各自独立的文件，在副本上校验基础库清单。"""
+    """复用已冻结的基础输入，跨磁盘时复制，在评分前核对摘要。"""
     entries = []
     for name, expected in inputs.items():
         relative = Path(name)
@@ -268,20 +251,32 @@ def copy_verified_inputs(base, work, inputs):
 
     def copy_file(entry):
         source, dest, expected = entry
-        shutil.copy2(source, dest)
+        try:
+            os.link(source, dest)
+        except OSError:
+            shutil.copy2(source, dest)
+            linked = False
+        else:
+            linked = True
         if fingerprint(dest) != expected:
             raise ValueError(f"输入快照已改变：{dest.relative_to(work)}")
-        return dest.stat().st_size
+        return linked, dest.stat().st_size
 
+    stats = {"copied_files": 0, "copied_bytes": 0, "linked_files": 0, "linked_bytes": 0, "io_threads": 4}
     with ThreadPoolExecutor(max_workers=4) as pool:
-        size = sum(pool.map(copy_file, entries))
-    return {"copied_files": len(inputs), "copied_bytes": size, "io_threads": 4}
+        for linked, size in pool.map(copy_file, entries):
+            prefix = "linked" if linked else "copied"
+            stats[prefix + "_files"] += 1
+            stats[prefix + "_bytes"] += size
+    return stats
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["base", "score", "build", "reproduce", "compare", "collect", "collect-membership", "docs"])
-    parser.add_argument("--catalog", type=Path, help="docs 使用的快照目录 JSON")
+    parser.add_argument("action", choices=["base", "score", "build", "reproduce", "compare", "collect", "collect-membership", "publish", "docs"])
+    parser.add_argument("--catalog", type=Path, help="publish 或 docs 使用的快照目录 JSON")
+    parser.add_argument("--dataset", choices=["hs300", "h30269"], help="选择数据集的当前配置或发布目标")
+    parser.add_argument("--candidate", type=Path, help="publish 使用的候选 SQLite 文件")
     parser.add_argument("--base", type=Path, help="score 使用的基础构建目录")
     parser.add_argument("--score-config", type=Path, help="score 使用的规则设置 JSON，可覆盖 thresholds")
     parser.add_argument("--config", type=Path)
@@ -291,7 +286,7 @@ def main():
     parser.add_argument("--end")
     parser.add_argument("--holdout-start", help="仅用于复现旧版带固定分组的构建")
     parser.add_argument("--offline", action="store_true", help="仅使用现有缓存构建固定股票池")
-    parser.add_argument("--cache", type=Path, default=LOCAL / "cache")
+    parser.add_argument("--cache", type=Path, help="原始输入目录，--dataset 默认使用对应数据集的 inputs")
     parser.add_argument("--repair-evidence", type=Path,
                         help="按已核验的分红和市净率证据补齐构建快照")
     parser.add_argument("--sw-industry-source", type=Path,
@@ -305,6 +300,15 @@ def main():
     parser.add_argument("--refresh", action="store_true", help="重新拉取现有行情、财务和分红缓存")
     parser.add_argument("--output", type=Path, default=LOCAL / "builds")
     args = parser.parse_args()
+    if args.action == "publish":
+        if not args.dataset or not args.candidate:
+            parser.error("publish 需要 --dataset 和 --candidate")
+        try:
+            entry = publish(args.catalog or LOCAL / "datasets/catalog.json", args.dataset, args.candidate)
+        except (OSError, ValueError, KeyError, sqlite3.Error) as error:
+            parser.error(str(error))
+        print(json.dumps(entry, ensure_ascii=False, indent=2))
+        return 0
     if args.action == "docs":
         try:
             count = generate_docs(args.catalog or LOCAL / "datasets/catalog.json", ROOT)
@@ -313,7 +317,7 @@ def main():
         print(f"已核对并生成 {count} 份数据集文档")
         return 0
     if args.catalog:
-        parser.error("--catalog 仅适用于 docs")
+        parser.error("--catalog 仅适用于 publish 或 docs")
     if args.cpu_workers not in (None, "auto") and not (args.cpu_workers.isascii() and args.cpu_workers.isdecimal() and int(args.cpu_workers) >= 1):
         parser.error("--cpu-workers 需要 auto 或正整数")
     if (args.action == "score") != bool(args.base):
@@ -338,12 +342,12 @@ def main():
         parser.error("自选区间选项需要 --symbols")
     if args.symbols and args.config:
         parser.error("自选股票池使用 v4 财务规则；离线复现可直接指定快照配置")
-    config = (args.config or ROOT / "config" / ("hs300-five-windows.json" if args.action == "base" else "hs300-v4.json" if args.symbols else "hs300.json")).resolve()
+    config = (args.config or ROOT / "config" / f"{args.dataset or 'hs300'}.json").resolve()
     settings = json.loads(config.read_bytes())
     pool_input = None
     if args.index_pool:
-        if not args.config or args.symbols or args.action not in ("collect", "base", "build", "reproduce"):
-            parser.error("--index-pool 需要 --config，支持 collect、base、build 和 reproduce")
+        if not (args.config or args.dataset) or args.symbols or args.action not in ("collect", "base", "build", "reproduce"):
+            parser.error("--index-pool 需要 --config 或 --dataset，支持 collect、base、build 和 reproduce")
         if settings.get("fixed_pool"):
             parser.error("--index-pool 需要按历史成员构建的配置，不能启用 fixed_pool")
         manifest = (args.index_pool / "manifest.json").read_bytes()
@@ -366,9 +370,6 @@ def main():
             settings["holdout_start"] = args.holdout_start
     if args.action not in ("reproduce", "score"):
         settings.pop("holdout_start", None)
-    if args.action == "base":
-        settings["horizons"] = [20, 40, 60, 120, 250]
-        settings["per_window_training"] = True
     date_keys = ["start", "end", "quote_start", "quote_end", "financial_start"]
     if "holdout_start" in settings:
         date_keys.append("holdout_start")
@@ -378,7 +379,8 @@ def main():
     horizons = settings["horizons"]
     if len(horizons) not in (3, 5) or sorted(set(horizons)) != horizons or min(horizons) < 1:
         raise ValueError("收益窗口须为三个或五个递增正整数")
-    cache = args.cache.resolve()
+    default_cache = LOCAL / "datasets" / args.dataset / "inputs" if args.dataset else LOCAL / "cache"
+    cache = (args.cache or default_cache).resolve()
     model = args.model_src.resolve()
     if args.action == "compare":
         result = compare(args.baseline, args.output)
@@ -540,7 +542,9 @@ def main():
         database = (work / DB_NAME).rename(work / "base.sqlite")
         with closing(read_db(database)) as db:
             coverage = dict(db.execute("SELECT horizon,count(*) FROM price_samples GROUP BY horizon"))
+        observed = json.loads((work / "hs300-daily-candidates-manifest.json").read_bytes())["last_observed_quote"]
         manifest = {"kind": "base", "settings": settings, "stage_seconds": elapsed, "staging": staged,
+                    "last_observed_quote": observed,
                     "database_sha256": fingerprint(database), "training_rows_by_horizon": coverage,
                     "source_manifest_sha256": fingerprint(work / "sources.json")}
         write_json(work / "manifest.json", manifest)
@@ -567,14 +571,10 @@ def main():
     elapsed["source_hashes"] = round(perf_counter() - started, 3)
     env["DATASET_WORK"] = str(work)
     concurrency = {}
-    for stage in (STAGES[1:] if args.base else STAGES):
+    for stage in (STAGES[2:] if args.base else STAGES):
         started = perf_counter()
         run(stage, env, offline=True)
         elapsed[stage] = round(perf_counter() - started, 3)
-        if stage == "audit-daily-release.py" and settings.get("index_membership"):
-            audit = json.loads((work / "hs300-daily-interface-release-audit.json").read_bytes())
-            if error := audit["pool_validation"].get("error"):
-                raise ValueError(f"历史成分审计失败：{error}")
         if stage == "build-interface-financial.py":
             started = perf_counter()
             concurrency = score(work, env, args.cpu_workers, args.score_workers)
@@ -592,17 +592,23 @@ def main():
             """))
         else:
             eligible = dict(db.execute("SELECT horizon,count(*) FROM training_samples GROUP BY horizon"))
+    if args.base:
+        observed = base_manifest.get("last_observed_quote")
+    else:
+        observed = json.loads((work / "hs300-daily-candidates-manifest.json").read_bytes())["last_observed_quote"]
     manifest = {"settings": settings, "eligible": eligible, "database_sha256": fingerprint(database),
+                "last_observed_quote": observed,
                 "python": sys.version, "model_src": str(model),
                 "model_revision": model_revision,
                 "dependencies": {name: metadata.version(name) for name in
                                  ("akshare", "numpy", "pandas", "pydantic", "PyYAML")},
-                "source_manifest_sha256": fingerprint(work / "sources.json")}
+                "source_manifest_sha256": fingerprint(work / "sources.json"),
+                "release_audit_sha256": fingerprint(work / "hs300-daily-interface-release-audit.json")}
     if not settings.get("holdout_start"):
         manifest["training_rows_by_horizon"] = manifest.pop("eligible")
     if settings.get("fixed_pool"):
         with closing(read_db(database)) as db:
-            manifest["coverage"] = [dict(code=code, horizon=h, reason=status, rows=n)
+            manifest["coverage"] = [{"code": code, "horizon": h, "reason": status, "rows": n}
                 for code,h,status,n in db.execute("SELECT code,horizon,status,count(*) FROM training_candidates GROUP BY 1,2,3")]
             manifest["training_rows_by_horizon"] = dict(db.execute("SELECT horizon,count(*) FROM training_samples GROUP BY horizon"))
             seen = {r["code"] for r in manifest["coverage"]}

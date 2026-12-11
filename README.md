@@ -11,7 +11,7 @@
 
 <!-- datasets:end -->
 
-更新本地快照目录后，在仓库根目录运行 `python dataset.py docs --catalog local/datasets/catalog.json`。程序从 SQLite 读取实际覆盖和样本数，并更新上面的入口与各数据集介绍。
+训练时从 `local/datasets/catalog.json` 读取当前 SQLite 路径。切换当前数据集后，运行 `python dataset.py docs` 更新这里的样本统计和数据集介绍。
 
 ## 运行环境
 
@@ -102,6 +102,42 @@ ORDER BY code, day;
 
 财报特征采用东方财富提供的数值，从披露后的下一个交易日起使用。供应商后续修订可能反映在返回值中。接口更新时间用于审计。
 
+## 给已有快照补一个字段
+
+有具体字段需要补历史数据时，实现 `FieldSource.load(snapshot, code, days)`，再在 Python 中调用 `backfill`。每次调用适配器时会传入只读的 SQLite 连接、一只股票的代码及其目标观察日。适配器可以读取快照、计算数据或向数据源取数。 [接口定义](pipeline/field_backfill.py)
+
+每个结果用 `FieldValue(day, value, available_on)` 表示。日期用 Python 的 `date` 对象，值可以是整数、有限浮点数或文本。若数据在某日收盘后才发布，最早可用日填下一次可用于训练的观察日。遇到缺值可以省略该日。重复或超出请求范围的日期、观察日后才可用的值以及适配器异常都会回滚本次写入。
+
+```python
+from pathlib import Path
+
+from pipeline.field_backfill import backfill
+
+# adapter 是为目标字段实现的 FieldSource 实例。
+coverage = backfill(
+    Path("path/to/snapshot.sqlite"),
+    Path("path/to/features.sqlite"),
+    adapter,
+    field="example_field",
+    version="v1",
+    source="计算口径或数据来源",
+)
+print(coverage.filled_rows, coverage.target_rows, coverage.missing_rows)
+```
+
+省略 `start`、`end` 时处理快照中的全部观察日，传入 `date` 可限定范围，两端都包含。特征库以 SHA-256 绑定原快照，并在 `feature_versions` 中记录字段、版本、来源、日期范围及覆盖行数。相同字段版本只能写入一次。数据源或计算口径变化后，给该字段指定一个新版本。
+
+读取原快照时，用 SQLite 的 `ATTACH` 加载特征库，按股票与观察日关联，再指定字段和版本。以下查询保留样本行，特征缺失时 `value` 为 `NULL`。使用基础库时，可以将 `training_samples` 换为 `price_samples`。
+
+```sql
+ATTACH DATABASE 'path/to/features.sqlite' AS features;
+SELECT s.code, s.day, s.horizon, s.stock_return, f.value
+FROM training_samples AS s
+LEFT JOIN features.feature_values AS f
+  ON f.code = s.code AND f.day = s.day
+ AND f.field = 'example_field' AND f.version = 'v1';
+```
+
 ## 查找缺少的样本
 
 某只股票完全没有记录时，先看构建目录的 `manifest.json`，其中的 `settings.rejected` 列出未被接受的代码。股票已被接受时，在 `training_candidates` 里按 `code`、`day` 和 `horizon` 查 `status`。
@@ -139,7 +175,7 @@ python index_pool.py --index 399006 --start 2024-01-01 --end 2024-12-31
 
 默认沿用指数档案和公开来源。也可加 `--membership-file 成分.csv` 导入现有文件。CSV 包含 `code,start_date,end_date` 三列，调出日不属于该股票的成分区间，仍在池内的记录留空结束日。只有在需要逐股补录时才传入 `--sina-universe 股票.txt`，清单每行一个沪深 A 股代码。新浪使用最多 4 个请求线程，已缓存的证券可用 `--offline` 重放。导出时默认读取缓存中的沪深 300 日线作为交易日历，也可加 `--calendar 基准日线.json` 指定日历。导出日历须覆盖请求区间的两端，建库会将基准行情的交易日与导出清单逐日比对。
 
-把导出的**目录**传给数据集命令，并提供起止日期一致的构建配置。可以从 `config/hs300-five-windows.json` 复制配置，按研究区间调整观察日和行情起止。目录内的成分 CSV 与来源清单会一起写入构建快照。
+把导出的**目录**传给数据集命令，并提供起止日期一致的构建配置。可以从 `config/hs300.json` 复制配置，按研究区间调整观察日和行情起止。目录内的成分 CSV 与来源清单会一起写入构建快照。
 
 ```text
 python dataset.py collect --config 指数构建.json --index-pool "导出的指数目录" --model-src "../stock_robot/src"
@@ -152,15 +188,19 @@ python dataset.py base --config 指数构建.json --index-pool "导出的指数�
 
 如需补入申万行业历史，加上 `--sw-industry-source 工作簿目录`，目录中放置申万发布的 `StockClassifyUse_stock.xls` 和 `SwClassCode_2021.xls`。入口保留已有行业区间，补入原先缺失的历史记录，并随构建保存工作簿。补值证据中的旧版行业字典只用于相应版本内的历史记录。
 
-### 按沪深 300 当时的成分训练
+### 重建和发布当前数据集
 
-准备与配置匹配的 `local/cache/csi300_membership_intervals.csv` 和相应基础资料后，运行下面的命令。v4 配置覆盖 2018 至 2025 年，在 `daily_model_eligibility` 中提供 `return_20`、`return_40` 和 `return_60`。旧库中的 `excess_` 列是相对指数的超额收益，如需个股收益可用下列配置重建。
+当前构建配置分别是 `config/hs300.json` 和 `config/h30269.json`，两份都提供 20、40、60、120 和 250 日收益。`--dataset` 默认读取 `local/datasets/<数据集>/inputs/`，其中应有成分记录和核验清单、行情、财报、分红及补值证据。`--cache` 可指定另一份输入。新建或延长指数历史观察区间时，用上文的 `--index-pool` 提供核对过的每日成分。历史实验配置保存在 `config/legacy/`。
 
 ```text
-python dataset.py build --config config/hs300-v4.json --model-src "../stock_robot/src"
+python dataset.py build --dataset hs300 --model-src "../stock_robot/src"
+python dataset.py publish --dataset hs300 --candidate "构建输出的SQLite路径"
+python dataset.py docs
 ```
 
-如需 120 日和 250 日标签，改用 `config/hs300-five-windows.json`，再从 `training_samples` 按 `horizon` 读取。
+`build` 生成候选库与构建清单。`publish` 核验候选库和输入摘要、发布审计，并逐行检查当前快照已有的样本和非空字段。新增观察日或新到期标签有未解释的缺口时，命令列出示例并保留原来的当前快照。通过后，目录指针切换到候选 SQLite。已被实验或回填特征库引用的快照应保留。
+
+行情截止日以配置的 `quote_end` 为上限。输入中提供 `label-cutoff.json` 时，使用其中更早的 `through`。随输入提供已核验的 `label-calendar.json`，可标明尚未到期的标签日期。行情更新后，先同步截止日和日历，再构建候选库。
 
 ## 离线复现一次构建
 

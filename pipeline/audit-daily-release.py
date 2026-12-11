@@ -1,10 +1,9 @@
 import json
 import sqlite3
-from pathlib import Path
 
+from label_maturity import missing_window_status
 from membership import audit_frozen_membership
-from settings import ROOT
-from settings import HOLDOUT_START, HORIZONS, SETTINGS
+from settings import HOLDOUT_START, HORIZONS, ROOT, SETTINGS
 
 missing_labels = " OR ".join(f"s.return_{h} IS NULL" for h in HORIZONS)
 latest_endpoint = f"end_{HORIZONS[-1]}"
@@ -92,7 +91,11 @@ with sqlite3.connect(DB) as db:
                 f"WHEN m.split='development' AND m.end_{h} >= '{HOLDOUT_START}' THEN 'overlaps_holdout'"
                 if HOLDOUT_START else ""
             )
-            missing_end = f"WHEN m.end_{h} IS NULL THEN 'window_end_unavailable'" if not HOLDOUT_START else ""
+            has_maturity = db.execute("SELECT 1 FROM sqlite_schema WHERE name='label_maturity'").fetchone()
+            missing_end = (
+                f"WHEN m.end_{h} IS NULL THEN {missing_window_status('m.day', h)}" if has_maturity else
+                f"WHEN m.end_{h} IS NULL THEN 'window_end_unavailable'" if not HOLDOUT_START else ""
+            )
             queries.append(f"""
                 SELECT m.code, m.day, {"m.split," if HOLDOUT_START else ""} {h} AS horizon, m.end_{h} AS end_day,
                        m.return_{h} AS stock_return, m.signal_close, m.pe_ttm, m.pb_mrq,

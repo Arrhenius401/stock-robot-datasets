@@ -76,11 +76,15 @@ def render_dataset(entry, directory, page):
     if audit is not None:
         quality += " " + markdown_link("发布审计", audit_path, page)
     cutoff_path = snapshot / "label-cutoff.json"
-    cutoff = json.loads(cutoff_path.read_bytes())["through"] if cutoff_path.is_file() else settings["quote_end"]
+    cutoff = manifest.get("last_observed_quote")
+    if cutoff is None:
+        cutoff = json.loads(cutoff_path.read_bytes())["through"] if cutoff_path.is_file() else settings["quote_end"]
     references = [("构建清单", manifest_path)]
     for label, path in (
         ("成分核对记录", membership_path),
-        ("构建配置", snapshot / "base-config.json"),
+        ("构建配置", next((snapshot / name for name in (
+            "build-config.json", "index-build-config.json", "base-config.json",
+        ) if (snapshot / name).is_file()), snapshot / "base-config.json")),
         ("数据来源与文件摘要", snapshot / "sources.json"),
         ("数据缺口修复审计", snapshot / "data-gap-repair-audit.json"),
     ):
@@ -174,7 +178,7 @@ def generate_docs(catalog, root):
     document = json.loads(catalog.read_bytes())
     readme = root / "README.md"
     original = readme.read_text(encoding="utf-8")
-    marker = re.compile(r"<!-- datasets:start -->.*?<!-- datasets:end -->", re.S)
+    marker = re.compile(r"<!-- datasets:start -->.*?<!-- datasets:end -->", re.DOTALL)
     if len(marker.findall(original)) != 1:
         raise ValueError(f"{readme} 缺少唯一的数据集目录标记")
     pages = {}
