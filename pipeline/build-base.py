@@ -8,6 +8,7 @@ from contextlib import closing
 from datetime import date
 
 from corporate_actions import build_corporate_actions
+from dataset_layout import DATABASE, index_identity, membership_file
 from dividend_facts import dividend_events, trailing_yield
 from financial_periods import disclosed_periods
 from membership import audit_frozen_membership
@@ -68,10 +69,10 @@ def build_facts(db):
 
 
 def audit_base(db):
-    if SETTINGS.get("index_membership"):
+    if index_identity(SETTINGS):
         audit_frozen_membership(db, ROOT, SETTINGS)
     db.execute("CREATE TEMP TABLE membership(code TEXT, start TEXT, stop TEXT)")
-    with (ROOT / "csi300_membership_intervals.csv").open(encoding="utf-8-sig") as source:
+    with membership_file(ROOT, SETTINGS).open(encoding="utf-8-sig") as source:
         db.executemany("INSERT INTO membership VALUES(?,?,?)",
                        ((row["code"], row["start_date"], row["end_date"]) for row in csv.DictReader(source)))
     db.execute("CREATE INDEX membership_dates ON membership(code,start)")
@@ -103,7 +104,7 @@ def audit_base(db):
 
 
 def main():
-    with closing(sqlite3.connect(ROOT / "hs300-daily-interface-candidates.sqlite")) as db, db:
+    with closing(sqlite3.connect(ROOT / DATABASE)) as db, db:
         db.executescript("""
             CREATE TABLE financial_reports(code TEXT,period TEXT,notice TEXT,updated TEXT,
                 payload TEXT NOT NULL,disclosure_status TEXT NOT NULL, PRIMARY KEY(code,period)) WITHOUT ROWID;

@@ -8,6 +8,14 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+from .dataset_layout import (
+    INDEX_EVIDENCE,
+    RELEASE_AUDIT,
+    artifact,
+    index_identity,
+    registry,
+)
+
 
 def markdown_link(label, path, page):
     relative = Path(os.path.relpath(path, page.parent)).as_posix()
@@ -20,16 +28,16 @@ def render_dataset(entry, directory, page):
     manifest = json.loads(manifest_path.read_bytes())
     snapshot = database.parent
     settings = manifest["settings"]
-    membership_path = snapshot / "index-membership-manifest.json"
+    membership_path = snapshot / INDEX_EVIDENCE
     if membership_path.is_file():
         membership = json.loads(membership_path.read_bytes())
         name = membership["name"]
         code = membership["index"].split(".")[0]
-    elif entry["index"] == "hs300":
-        name, code = "沪深 300", "000300"
-        membership_path = snapshot / "csi300-reconstruction-validation.json"
     else:
-        name, code = entry.get("name", entry["index"]), entry.get("code", entry["index"])
+        definition = registry()["datasets"].get(entry["index"], {})
+        name = entry.get("name") or definition.get("name", entry["index"])
+        identity = index_identity(settings) or definition.get("index", entry["index"])
+        code = entry.get("code") or identity.split(".")[0]
     title = f"{name}（{code}）" if name != code else name
 
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
@@ -60,7 +68,7 @@ def render_dataset(entry, directory, page):
         for a, b, end, n in (statistics.get(h, (None, None, None, 0)),)
     )
     total = sum(row[-1] for row in statistics.values())
-    audit_path = snapshot / "hs300-daily-interface-release-audit.json"
+    audit_path = artifact(snapshot, RELEASE_AUDIT)
     audit = json.loads(audit_path.read_bytes()) if audit_path.is_file() else None
     if audit is None:
         quality = "该快照暂无发布审计报告。"
@@ -82,6 +90,7 @@ def render_dataset(entry, directory, page):
     references = [("构建清单", manifest_path)]
     for label, path in (
         ("成分核对记录", membership_path),
+        ("旧版成分核对记录", snapshot / "csi300-reconstruction-validation.json"),
         ("构建配置", next((snapshot / name for name in (
             "build-config.json", "index-build-config.json", "base-config.json",
         ) if (snapshot / name).is_file()), snapshot / "base-config.json")),
@@ -95,15 +104,16 @@ def render_dataset(entry, directory, page):
     if settings.get("holdout_start"):
         legacy_note = (
             "\n这份快照的 `training_samples` 带有当时的固定日期筛选。"
-            "下例直接按样本质量与本次实验的日期取数。表中的样本数包含跨过旧分界日且资料齐全的样本。\n"
+            "表中的样本数包含跨过旧分界日且资料齐全的样本。"
+            "重新划分训练和验证样本时，请使用 README 中的 Python 接口。\n"
         )
     return title, f"""<!-- 由 dataset.py docs 生成。 -->
 
 # {title}历史成分训练数据集
 
-## 1. 数据集概览
+## 当前快照
 
-数据集提供历史成分股的收盘特征和未来价格收益。每条可用样本对应一只股票、一个观察日和一个预测期限。
+取样、训练划分和字段含义见 [读取数据](../../README.md#读取数据)。
 
 | 项目 | 覆盖范围 |
 |---|---|
@@ -114,48 +124,23 @@ def render_dataset(entry, directory, page):
 | 各期限可用样本合计 | {total:,} 条 |
 | SQLite | {markdown_link("数据库", database, page)} |
 
-## 2. 时间覆盖与样本规模
+## 各期限的可用样本
 
 观察日是模型使用当天收盘特征的日期。标签结束日是计算实际收益用到的最后一个交易日。下表统计每个期限所有资料齐全的样本，训练时再选择日期范围。
 
 | 预测期限（交易日） | 首个观察日 | 最后观察日 | 最晚标签结束日 | 可用样本数 |
 |---:|---|---|---|---:|
 {table}
-
-## 3. 数据访问与样本查询
-
-在 Stock Robot 的项目环境中导入 `backtest.daily_dataset`。以下示例选择 {horizons[0]} 个交易日作为预测期限，将 2025-01-01 及以后的观察留作验证。
 {legacy_note}
-```python
-from pathlib import Path
-from backtest.daily_dataset import load_model_samples, load_training
-
-database = Path("此快照的 SQLite 路径")
-boundary = "2025-01-01"
-horizons = ({horizons[0]},)
-training, _ = load_training(database, boundary=boundary, horizons=horizons)
-validation = load_model_samples(database, start=boundary, horizons=horizons)
-```
-
-训练样本的标签在分界日前结束。留出样本从分界日开始观察。分界日前观察、标签在分界日当天或之后才结束的样本会跨过分界，本次实验跳过这些样本。训练时用估值、股息率和评分等特征预测 `return_{horizons[0]}`。评估时把留出样本的同一组特征输入训练好的模型，再把预测值与这批样本的实际收益比较。
-
-## 4. 特征定义与收益标签口径
-
-- `pe_ttm`、`pb_mrq` 和 `dividend_yield` 是观察日的市盈率、市净率与股息率。`financial`、`technical`、`valuation` 分别为财务、技术和估值评分。
-- 标签按观察日后的第一个交易日开盘价和第 N 个交易日收盘价计算。以 10 元开盘、11 元收盘为例，价格收益为 `11 ÷ 10 − 1 = 0.10`。现金分红、送转调整和交易成本均在计算范围之外。
-- 财报从披露后的下一个交易日纳入。样本采用供应商在构建时返回的数值，其中可能包含观察日之后的修订。
-
-## 5. 数据质量与使用限制
+## 审计和来源
 
 {quality}
 
-停牌、退市、评分资料不足或缺少期末价格会影响样本入选。可在 `training_candidates` 中按股票代码、观察日和期限查看 `status`。要求使用观察日当时可见的财报版本时，可按读取结果的 `point_in_time_status` 筛选。
-
-## 6. 数据来源与复现
-
-观察日历与个股日线来自 BaoStock，财报来自东方财富。成分与补值来源见快照保存的记录。复现实验时记录快照、预测期限和分界日。
+观察日历与个股日线来自 BaoStock，财报来自东方财富。成分核对及补值证据随快照保存。
 
 {evidence_links}
+
+重建这份数据集时，先看 [构建数据](../../README.md#构建数据)。发布和复现命令见 [进阶操作](../../README.md#进阶操作)。
 """
 
 

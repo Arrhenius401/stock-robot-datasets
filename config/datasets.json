@@ -1,0 +1,9 @@
+{
+  "default": "hs300",
+  "default_calendar": "sh.000300",
+  "scoring_thresholds": {"attack": 7, "watch": 4},
+  "datasets": {
+    "hs300": {"name": "沪深 300", "index": "000300.XSHG", "config": "hs300.json"},
+    "h30269": {"name": "红利低波", "index": "H30269.XSHG", "config": "h30269.json"}
+  }
+}

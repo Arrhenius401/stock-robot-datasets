@@ -6,6 +6,8 @@ import re
 import shutil
 from datetime import date, timedelta
 
+from .dataset_layout import MEMBERSHIP
+
 
 def prepare_pool(cache, work, filename, settings):
     listing_file = cache / "baostock-listing.json"
@@ -68,8 +70,10 @@ def fixed_settings(settings, start, end):
     first, last = date.fromisoformat(start), date.fromisoformat(end)
     if first > last:
         raise ValueError("开始日期晚于结束日期")
-    settings.update(fixed_pool=True, reference_hs300=False, start=start, end=end,
-                    membership="csi300_membership_intervals.csv", horizons=[20, 40, 60, 120, 250],
+    settings.pop("reference_hs300", None)
+    settings.pop("index_membership", None)
+    settings.update(fixed_pool=True, start=start, end=end,
+                    membership=MEMBERSHIP, horizons=[20, 40, 60, 120, 250],
                     quote_start=(first - timedelta(days=370)).isoformat(),
                     quote_end=(last + timedelta(days=400)).isoformat(),
                     financial_start=(first - timedelta(days=1100)).isoformat())
@@ -79,6 +83,7 @@ def supplement_industry(snapshot, symbols):
     import hashlib
     from io import BytesIO
     from urllib.request import urlopen
+
     import pandas as pd
 
     path = snapshot / "sw-industry-coverage.json"

@@ -4,6 +4,13 @@ import sqlite3
 from collections import Counter, defaultdict
 from contextlib import closing
 
+from dataset_layout import (
+    CANDIDATES_MANIFEST,
+    DATABASE,
+    evidence_file,
+    index_identity,
+    membership_file,
+)
 from label_maturity import label_calendar, write_label_maturity
 from settings import BENCHMARK, HOLDOUT_START, HORIZONS, ROOT, SETTINGS
 
@@ -31,13 +38,13 @@ def main():
     if HOLDOUT_START and not (fixed or SETTINGS.get("per_window_training")) and indices[-1] + max(HORIZONS) >= len(calendar):
         raise ValueError("历史指数配置缺少完整的标签日历")
     intervals = defaultdict(list)
-    with (ROOT / "csi300_membership_intervals.csv").open(encoding="utf-8-sig") as source:
+    with membership_file(ROOT, SETTINGS).open(encoding="utf-8-sig") as source:
         for row in csv.DictReader(source):
             if row["start_date"] <= calendar[indices[-1]] and (
                 not row["end_date"] or row["end_date"] > calendar[indices[0]]
             ):
                 intervals[row["code"]].append((row["start_date"], row["end_date"]))
-    target = ROOT / "hs300-daily-interface-candidates.sqlite"
+    target = ROOT / DATABASE
     scratch = target.with_suffix(".part")
     counters = defaultdict(Counter)
     with closing(sqlite3.connect(scratch)) as db, db:
@@ -91,7 +98,14 @@ def main():
         composition = dict(db.execute("SELECT day,SUM(can_open_position) FROM daily_samples GROUP BY day"))
         if not fixed:
             assert len(composition)==len(indices)
-        anomalies = {day:count for day,count in composition.items() if not fixed and count!=300}
+        anomalies = {}
+        if not fixed and index_identity(SETTINGS):
+            evidence = json.loads(evidence_file(ROOT, SETTINGS).read_bytes())
+            exceptions = evidence.get("exceptions", {})
+            anomalies = {
+                day: count for day, count in composition.items()
+                if count != exceptions.get(day, {}).get("size", evidence["expected_size"])
+            }
         for horizon in HORIZONS:
             invalid = db.execute(f"""SELECT count(*) FROM daily_samples WHERE
                 end_{horizon} IS NOT NULL AND NOT (day < next_open_date AND next_open_date <= end_{horizon})""").fetchone()[0]
@@ -105,7 +119,7 @@ def main():
                         if not (ROOT/"daily"/f"{'sh' if code.startswith('6') else 'sz'}.{code}.json").exists()),
                     counts=counters, label_basis="个股不复权价格收益率（下一交易日开盘至第 N 个交易日收盘）",
                     completion="仅逐日行情和标签候选；待核实成分与财报并按统一模型重算信号")
-    (ROOT/"hs300-daily-candidates-manifest.json").write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding="utf8")
+    (ROOT / CANDIDATES_MANIFEST).write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding="utf8")
     print(json.dumps({k:v for k,v in manifest.items() if k!="member_count_anomalies"},ensure_ascii=False),len(anomalies))
 
 if __name__ == "__main__":

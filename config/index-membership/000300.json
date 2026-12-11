@@ -6,6 +6,9 @@
     "CSI300"
   ],
   "exchange": "XSHG",
+  "snapshot_source": "baostock",
+  "snapshot_query": "query_hs300_stocks",
+  "expected_size": 300,
   "start": "2018-01-01",
   "end": "2025-12-31",
   "interval_file": "csi300_membership_intervals.csv",

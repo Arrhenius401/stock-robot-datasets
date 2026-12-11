@@ -8,6 +8,10 @@ from datetime import date
 from hashlib import sha256
 from itertools import groupby
 
+if __package__:
+    from .dataset_layout import evidence_file, index_identity, membership_file
+else:
+    from dataset_layout import evidence_file, index_identity, membership_file
 
 def stock_code(code):
     if not isinstance(code, str) or not re.fullmatch(r"(?:6[0-9]|00|30)[0-9]{4}", code):
@@ -48,6 +52,41 @@ def read_membership(raw):
     return rows
 
 
+def members(values):
+    codes = {stock_code(code) for code in values}
+    if len(codes) != len(values):
+        raise ValueError("成员含重复代码或非沪深 A 股代码")
+    return codes
+
+
+def intervals_for(pack, cache):
+    if "interval_file" in pack:
+        path = cache / pack["interval_file"]
+        raw = path.read_bytes()
+        if sha256(raw).hexdigest() != pack["sha256"]:
+            raise ValueError(f"成分表与已核验版本不一致：{path}")
+        return read_membership(raw)
+
+    active = dict.fromkeys(members(pack["initial"]), pack["start"])
+    intervals = []
+    timeline = [(event["day"], 0, event) for event in pack["events"]]
+    timeline.extend((check["day"], 1, check) for check in pack["checks"])
+    for day, kind, row in sorted(timeline, key=lambda item: item[:2]):
+        if not pack["start"] <= day <= pack["end"]:
+            raise ValueError(f"{day} 超出证据覆盖区间")
+        if kind == 1:
+            if members(row["members"]) != active.keys():
+                raise ValueError(f"{day} 重建成员与完整名单不一致")
+            continue
+        added, removed = members(row["added"]), members(row["removed"])
+        if added & active.keys() or not removed <= active.keys():
+            raise ValueError(f"{day} 的调入调出与上一期成员冲突")
+        for code in removed:
+            intervals.append((code, active.pop(code), day))
+        active.update(dict.fromkeys(added, day))
+    return intervals + [(code, first, "") for code, first in active.items()]
+
+
 def validate_days(rows, evidence, days):
     lower, upper = map(iso_day, evidence["coverage"])
     if lower > upper:
@@ -67,6 +106,15 @@ def validate_days(rows, evidence, days):
                 or len(listed) != len(check["members"])):
             raise ValueError(f"{day} 的独立名单重复、越界或缺少来源")
         checks[day] = listed
+    transitions = defaultdict(list)
+    requested = set(days)
+    for item in evidence.get("transitions", []):
+        code, before, day = stock_code(item["code"]), iso_day(item["before"]), iso_day(item["day"])
+        if not lower <= before < day <= upper or type(item["member"]) is not bool or not item.get("source"):
+            raise ValueError(f"{code} 的成分变更证据不完整：{day}")
+        if requested and min(requested) <= before < day <= max(requested):
+            transitions[before].append((code, not item["member"]))
+            transitions[day].append((code, item["member"]))
     events = defaultdict(lambda: (set(), set()))
     for code, first, stop in rows:
         events[first][0].add(code)
@@ -75,9 +123,8 @@ def validate_days(rows, evidence, days):
     timeline = iter(sorted(events.items()))
     event = next(timeline, None)
     active = set()
-    requested = set(days)
     result = {}
-    for day in sorted(requested | checks.keys()):
+    for day in sorted(requested | checks.keys() | transitions.keys()):
         if not lower <= day <= upper:
             raise ValueError(f"{day} 超出成分证据覆盖区间 {lower} 至 {upper}")
         while event is not None and event[0] <= day:
@@ -90,6 +137,9 @@ def validate_days(rows, evidence, days):
             raise ValueError(f"{day} 成分数为 {len(active)}，预期 {expected_size}")
         if day in checks and active != checks[day]:
             raise ValueError(f"{day} 与独立名单不一致，缺少 {sorted(checks[day] - active)}，多出 {sorted(active - checks[day])}")
+        for code, member in transitions[day]:
+            if (code in active) != member:
+                raise ValueError(f"{day} 的成分变更与公告不一致：{code}")
         if day in requested:
             result[day] = active.copy()
     return result
@@ -116,16 +166,16 @@ def audit_membership(db, raw, evidence, days):
 
 
 def audit_frozen_membership(db, root, settings):
-    evidence = json.loads((root / "index-membership-manifest.json").read_bytes())
-    if evidence["index"] != settings["index_membership"]:
+    evidence = json.loads(evidence_file(root, settings).read_bytes())
+    if evidence["index"] != index_identity(settings):
         raise ValueError("指数代码与成分来源清单不一致")
     benchmark = (root / "daily" / (settings["benchmark"] + ".json")).read_bytes()
     days = calendar_days(benchmark, settings["start"], settings["end"])
     if not days:
         raise ValueError("基准行情没有可核对的交易日")
-    if days != evidence["trading_days"]:
+    if days != [day for day in evidence["trading_days"] if settings["start"] <= day <= settings["end"]]:
         raise ValueError("建库基准日历与导出时核验的交易日不一致")
     lower, upper = evidence["coverage"]
     if not lower <= settings["start"] <= settings["end"] <= upper:
         raise ValueError("观察区间超出成分证据覆盖范围")
-    return audit_membership(db, (root / "csi300_membership_intervals.csv").read_bytes(), evidence, days)
+    return audit_membership(db, membership_file(root, settings).read_bytes(), evidence, days)

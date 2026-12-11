@@ -3,6 +3,7 @@ import sqlite3
 import unittest
 from hashlib import sha256
 
+from pipeline.index_snapshots import collect_snapshots
 from pipeline.membership import (
     audit_membership,
     calendar_days,
@@ -11,6 +12,26 @@ from pipeline.membership import (
 )
 from pipeline.quote_retry import EofAwareSocket, RetryableQuoteError, query_with_retry
 from pipeline.sina_membership import parse_history
+
+
+def test_snapshot_uses_requested_index_and_verified_inputs(tmp_path):
+    import json
+
+    raw = b"code,start_date,end_date\n000001,2025-01-02,\n"
+    (tmp_path / "membership.csv").write_bytes(raw)
+    (tmp_path / "index-membership-manifest.json").write_text(json.dumps({
+        "index": "399006.XSHE", "coverage": ["2025-01-02", "2025-01-03"], "expected_size": 1,
+        "membership_sha256": sha256(raw).hexdigest(), "sources": ["核验名单"],
+        "checks": [{"day": "2025-01-02", "members": ["000001"], "source": "公告"}],
+    }), encoding="utf-8")
+    output = collect_snapshots(
+        {"index_membership": "399006.XSHE"}, tmp_path, ["2025-01-02"],
+        {"code": "399006", "exchange": "XSHE"}, offline=True,
+    )
+    assert output.name == "399006.XSHE"
+    assert json.loads((output / "2025-01-02.json").read_bytes()) == {
+        "index": "399006.XSHE", "day": "2025-01-02", "members": ["000001"], "sources": ["核验名单"],
+    }
 
 
 class MembershipTests(unittest.TestCase):

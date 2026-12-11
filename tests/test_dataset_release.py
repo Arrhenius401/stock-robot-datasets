@@ -28,7 +28,7 @@ def test_label_calendar_distinguishes_missing_quotes_and_pending_maturity(tmp_pa
     assert cutoff == date(2026, 12, 7)
 
 
-def make_candidate(directory, volume, *, ready=True):
+def make_candidate(directory, volume, *, ready=True, identity=None):
     directory.mkdir()
     db_path = directory / "training.sqlite"
     with closing(sqlite3.connect(db_path)) as db, db:
@@ -47,9 +47,11 @@ def make_candidate(directory, volume, *, ready=True):
     sources = directory / "sources.json"
     sources.write_text(json.dumps({"inputs": {}, "model_files": {}}))
     audit = directory / AUDIT_NAME
-    audit.write_text(json.dumps({"release_ready": ready, "release_blockers": []}))
+    audit.write_text(json.dumps({
+        "release_ready": ready, "release_blockers": [], "pool_validation": {"index": identity},
+    }))
     (directory / "manifest.json").write_text(json.dumps({
-        "settings": {"benchmark": "test", "start": "2025-01-01", "end": "2025-01-02",
+        "settings": {"benchmark": "test", "index_membership": identity, "start": "2025-01-01", "end": "2025-01-02",
                      "quote_end": "2025-06-01", "horizons": [20]},
         "database_sha256": fingerprint(db_path),
         "release_audit_sha256": fingerprint(audit),
@@ -80,3 +82,18 @@ def test_release_gates_preserve_current_snapshot_and_compare_includes_observatio
     eligible = make_candidate(tmp_path / "eligible", 100)
     assert publish(catalog, "test", eligible)["database_sha256"] == fingerprint(eligible)
     assert json.loads(catalog.read_bytes())["datasets"][0]["database"] == "eligible/training.sqlite"
+
+
+def test_first_release_uses_index_from_dataset_registry(tmp_path, monkeypatch):
+    from pipeline import dataset_release
+
+    monkeypatch.setattr(dataset_release, "registry", lambda: {
+        "datasets": {"third-index": {"index": "399006.XSHE", "name": "创业板指"}},
+    })
+    catalog = tmp_path / "catalog.json"
+    catalog.write_text('{"datasets":[]}')
+    wrong = make_candidate(tmp_path / "wrong", 100, identity="000300.XSHG")
+    with pytest.raises(ValueError, match="对应指数"):
+        publish(catalog, "third-index", wrong)
+    candidate = make_candidate(tmp_path / "new", 100, identity="399006.XSHE")
+    assert publish(catalog, "third-index", candidate)["database"] == "new/training.sqlite"

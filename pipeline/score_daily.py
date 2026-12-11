@@ -25,6 +25,7 @@ from report.signal import SignalConfig
 report_options = ({"include_model_identity": False}
                   if "include_model_identity" in signature(assess_report_signal).parameters else {})
 
+from dataset_layout import DATABASE, artifact
 from settings import ROOT as root
 def read(path):
  return json.loads(path.read_text(encoding="utf8"))
@@ -191,10 +192,10 @@ def negative_facts(code, date_key, period, valuation):
 zone=ZoneInfo("Asia/Shanghai")
 interface_mode = os.environ.get("STOCK_ROBOT_INTERFACE_DATASET") == "1"
 selected_codes = set(filter(None, os.environ.get("STOCK_ROBOT_RESCORE_CODES", "").split(",")))
-database = "hs300-daily-interface-candidates.sqlite" if interface_mode else "hs300-daily-candidates.sqlite"
+database = artifact(root, DATABASE)
 def score_database(score_db=None):
     models = {}
-    with sqlite3.connect(score_db or root/database, uri=True) as db:
+    with sqlite3.connect(score_db or database, uri=True) as db:
      codes = {
         code: f"{'sh' if code.startswith('6') else 'sz'}.{code}"
         for (code,) in db.execute("SELECT DISTINCT code FROM verified_daily_financial")

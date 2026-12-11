@@ -9,7 +9,13 @@ import tempfile
 from datetime import date
 from pathlib import Path
 
-from pipeline.membership import calendar_days, read_membership, validate_days
+from pipeline.dataset_layout import registry
+from pipeline.membership import (
+    calendar_days,
+    intervals_for,
+    read_membership,
+    validate_days,
+)
 
 ROOT = Path(__file__).resolve().parent
 
@@ -46,41 +52,6 @@ def resolve(query, catalog):
     raise ValueError(f"未找到指数 {query}。已支持：" + "、".join(p["name"] for p in packs))
 
 
-def members(values):
-    codes = set(values)
-    if len(codes) != len(values) or any(not re.fullmatch(r"(?:6[0-9]|00|30)[0-9]{4}", c) for c in codes):
-        raise ValueError("成员含重复代码或非沪深 A 股代码")
-    return codes
-
-
-def intervals_for(pack, cache):
-    if "interval_file" in pack:
-        path = cache / pack["interval_file"]
-        if hashlib.sha256(path.read_bytes()).hexdigest() != pack["sha256"]:
-            raise ValueError(f"成分表与已核验版本不一致：{path}")
-        with path.open(encoding="utf-8-sig", newline="") as stream:
-            return [(r["code"], r["start_date"], r["end_date"]) for r in csv.DictReader(stream)]
-
-    active = dict.fromkeys(members(pack["initial"]), pack["start"])
-    intervals = []
-    timeline = [(event["day"], 0, event) for event in pack["events"]]
-    timeline.extend((check["day"], 1, check) for check in pack["checks"])
-    for day, kind, row in sorted(timeline, key=lambda item: item[:2]):
-        if not pack["start"] <= day <= pack["end"]:
-            raise ValueError(f"{day} 超出证据覆盖区间")
-        if kind == 1:
-            if members(row["members"]) != active.keys():
-                raise ValueError(f"{day} 重建成员与完整名单不一致")
-            continue
-        added, removed = members(row["added"]), members(row["removed"])
-        if added & active.keys() or not removed <= active.keys():
-            raise ValueError(f"{day} 的调入调出与上一期成员冲突")
-        for code in removed:
-            intervals.append((code, active.pop(code), day))
-        active.update(dict.fromkeys(added, day))
-    return intervals + [(code, first, "") for code, first in active.items()]
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--index", required=True, help="指数名称、代码或带交易所后缀的代码")
@@ -95,7 +66,7 @@ def main():
     inputs.add_argument("--membership-file", type=Path, help="导入历史成分区间 CSV")
     inputs.add_argument("--sina-universe", type=Path, help="按清单逐股查询新浪历史成分")
     parser.add_argument("--evidence", type=Path, help="覆盖区间、预期规模和独立名单 JSON")
-    parser.add_argument("--calendar", type=Path, help="已有基准日线 JSON，默认使用缓存中的沪深 300 日线")
+    parser.add_argument("--calendar", type=Path, help="核对成分日期用的日线 JSON")
     args = parser.parse_args()
     start, end = args.start.isoformat(), args.end.isoformat()
     if args.start > args.end or args.end > date.today():
@@ -112,7 +83,7 @@ def main():
                 raise ValueError(f"证据覆盖 {lower} 至 {upper}，请求 {start} 至 {end}")
             if not any(start <= check["day"] <= end for check in evidence.get("checks", [])):
                 raise ValueError("请求的区间缺少独立名单核对")
-            calendar = args.calendar or args.cache / "daily/sh.000300.json"
+            calendar = args.calendar or args.cache / "daily" / (registry()["default_calendar"] + ".json")
             calendar_raw = calendar.read_bytes()
             days = calendar_days(calendar_raw, start, end)
             if not days:
@@ -143,6 +114,9 @@ def main():
                         "checks": [row for row in evidence["checks"] if start <= row["day"] <= end],
                         "exceptions": {day: value for day, value in evidence.get("exceptions", {}).items()
                                        if start <= day <= end}}
+            evidence["transitions"] = [
+                row for row in evidence.get("transitions", []) if start <= row["before"] < row["day"] <= end
+            ]
             validate_days(intervals, evidence, days)
     except (ValueError, OSError, KeyError, TypeError) as error:
         parser.error(str(error))
@@ -169,7 +143,7 @@ def main():
                         coverage=[pack["start"], pack["end"]], sources=pack["sources"],
                         membership_sha256=hashlib.sha256(raw_membership).hexdigest())
         if evidence:
-            manifest.update({key: evidence[key] for key in ("coverage", "expected_size", "checks", "exceptions")})
+            manifest.update({key: evidence[key] for key in ("coverage", "expected_size", "checks", "exceptions", "transitions")})
             manifest["trading_days"] = days
             manifest["calendar"] = {"file": calendar.name, "sha256": hashlib.sha256(calendar_raw).hexdigest()}
             if evidence.get("sources"):

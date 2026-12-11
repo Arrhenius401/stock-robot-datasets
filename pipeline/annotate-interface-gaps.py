@@ -9,9 +9,11 @@ from datetime import date, timedelta
 from functools import lru_cache
 from itertools import groupby
 
+from dataset_layout import DATABASE as DATABASE_NAME
 from financial_evidence import FinancialEvidence
 from settings import HORIZONS, ROOT, SETTINGS
-DATABASE = ROOT / "hs300-daily-interface-candidates.sqlite"
+
+DATABASE = ROOT / DATABASE_NAME
 
 
 

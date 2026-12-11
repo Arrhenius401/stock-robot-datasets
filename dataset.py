@@ -5,6 +5,7 @@ import csv
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -30,6 +31,18 @@ from pipeline.data_gap_repair import (
     repair_snapshot,
 )
 from pipeline.dataset_docs import generate_docs
+from pipeline.dataset_layout import (
+    CANDIDATES_MANIFEST,
+    DATABASE,
+    INDEX_EVIDENCE,
+    MEMBERSHIP,
+    RELEASE_AUDIT,
+    artifact,
+    evidence_file,
+    index_identity,
+    membership_file,
+    registry,
+)
 from pipeline.dataset_release import fingerprint, publish
 from pipeline.fixed_pool import fixed_settings, prepare_pool, supplement_industry
 from pipeline.membership import read_membership
@@ -39,9 +52,9 @@ from pipeline.snapshot_comparison import compare, read_db
 
 ROOT = Path(__file__).resolve().parent
 LOCAL = ROOT / "local"
-DB_NAME = "hs300-daily-interface-candidates.sqlite"
+DB_NAME = DATABASE
 STAGES = (
-    "build-hs300-daily-candidates.py", "build-base.py", "build-interface-financial.py",
+    "build-daily-candidates.py", "build-base.py", "build-interface-financial.py",
     "audit-daily-release.py", "annotate-interface-gaps.py",
 )
 def folder_manifest(root):
@@ -161,7 +174,7 @@ def required_codes(directory, settings, pool_input=None):
         codes = {code for code, start, end in read_membership(pool_input[0])
                  if start <= settings["end"] and (not end or end > settings["start"])}
     else:
-        with (directory / settings["membership"]).open(encoding="utf-8-sig") as source:
+        with membership_file(directory, settings).open(encoding="utf-8-sig") as source:
             codes = {row["code"] for row in csv.DictReader(source)
                      if row["start_date"] <= settings["end"]
                      and (not row["end_date"] or row["end_date"] > settings["start"])}
@@ -212,9 +225,8 @@ def stage_input(cache, work, settings, pool_input=None):
     file_names = {
         "baostock-listing.json", "sw-industry-coverage.json", "eastmoney-announced-annual-roe.json",
         "financial-evidence.json", "corporate-actions.json", "verified-prelisting-dividends.json",
-        "data-gap-evidence.json", "data-gap-repair-audit.json", "csi300-reconstruction-validation.json",
-        "index-membership-manifest.json", "label-calendar.json", "label-cutoff.json",
-        settings["membership"], settings.get("historical_scoring_template"),
+        "data-gap-evidence.json", "data-gap-repair-audit.json",
+        "label-calendar.json", "label-cutoff.json", settings.get("historical_scoring_template"),
         settings.get("negative_valuation_proofs"),
     }
     for name in sorted(file_names - {None}):
@@ -225,15 +237,15 @@ def stage_input(cache, work, settings, pool_input=None):
     stage_financial_evidence(work)
     if not (work / "corporate-actions.json").exists():
         shutil.copy2(ROOT / "config/corporate-actions.json", work / "corporate-actions.json")
-    membership = settings["membership"]
-    if Path(membership).name != membership:
-        raise ValueError("成分文件名须位于缓存根目录")
     if pool_input:
         raw, manifest = pool_input
-        (work / "csi300_membership_intervals.csv").write_bytes(raw)
-        (work / "index-membership-manifest.json").write_bytes(manifest)
-    elif membership != "csi300_membership_intervals.csv":
-        shutil.copy2(work / membership, work / "csi300_membership_intervals.csv")
+        (work / MEMBERSHIP).write_bytes(raw)
+        (work / INDEX_EVIDENCE).write_bytes(manifest)
+    else:
+        stage_file(membership_file(cache, settings), work / MEMBERSHIP)
+        if index_identity(settings) and not settings.get("fixed_pool"):
+            stage_file(evidence_file(cache, settings), work / INDEX_EVIDENCE)
+    settings["membership"] = MEMBERSHIP
     return stats
 
 
@@ -272,10 +284,11 @@ def copy_verified_inputs(base, work, inputs):
 
 
 def main():
+    definitions = registry()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["base", "score", "build", "reproduce", "compare", "collect", "collect-membership", "publish", "docs"])
     parser.add_argument("--catalog", type=Path, help="publish 或 docs 使用的快照目录 JSON")
-    parser.add_argument("--dataset", choices=["hs300", "h30269"], help="选择数据集的当前配置或发布目标")
+    parser.add_argument("--dataset", help="选择数据集的当前配置或发布目标")
     parser.add_argument("--candidate", type=Path, help="publish 使用的候选 SQLite 文件")
     parser.add_argument("--base", type=Path, help="score 使用的基础构建目录")
     parser.add_argument("--score-config", type=Path, help="score 使用的规则设置 JSON，可覆盖 thresholds")
@@ -292,7 +305,8 @@ def main():
     parser.add_argument("--sw-industry-source", type=Path,
                         help="包含申万个股行业历史和 2021 版行业字典工作簿的目录")
     parser.add_argument("--model-src", type=Path, default=LOCAL / "model/src")
-    parser.add_argument("--baseline", type=Path, default=LOCAL / "baseline" / DB_NAME)
+    parser.add_argument("--baseline", type=Path, default=artifact(LOCAL / "baseline", DATABASE),
+                        help="compare 或 reproduce 使用的基线 SQLite")
     parser.add_argument("--reuse-scores-from", type=Path, help="从已有构建按输入指纹增量复用评分")
     parser.add_argument("--score-workers", choices=["auto", *map(str, range(1, 9))])
     parser.add_argument("--cpu-workers", help="整次构建的 CPU 进程上限，auto 或正整数")
@@ -300,6 +314,8 @@ def main():
     parser.add_argument("--refresh", action="store_true", help="重新拉取现有行情、财务和分红缓存")
     parser.add_argument("--output", type=Path, default=LOCAL / "builds")
     args = parser.parse_args()
+    if args.dataset and not re.fullmatch("[a-z0-9][a-z0-9-]*", args.dataset):
+        parser.error("--dataset 需要小写数据集标识")
     if args.action == "publish":
         if not args.dataset or not args.candidate:
             parser.error("publish 需要 --dataset 和 --candidate")
@@ -338,11 +354,18 @@ def main():
         parser.error("--symbols 需要 build 或 reproduce 和固定 --start、--end")
     if args.holdout_start and args.action != "reproduce":
         parser.error("请在训练时指定分界日，--holdout-start 仅用于复现旧构建")
-    if not args.symbols and any((args.start, args.end, args.holdout_start, args.offline)):
+    if not args.symbols and any((args.start, args.end, args.holdout_start, args.offline and args.action != "collect-membership")):
         parser.error("自选区间选项需要 --symbols")
     if args.symbols and args.config:
         parser.error("自选股票池使用 v4 财务规则；离线复现可直接指定快照配置")
-    config = (args.config or ROOT / "config" / f"{args.dataset or 'hs300'}.json").resolve()
+    if args.action == "compare":
+        result = compare(args.baseline, args.output)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return int(any(item["differences"] for item in result.values()))
+    definition = definitions["datasets"].get(args.dataset or definitions["default"])
+    if not args.config and definition is None:
+        parser.error("未知数据集，请登记构建配置或提供 --config")
+    config = (args.config or ROOT / "config" / definition["config"]).resolve()
     settings = json.loads(config.read_bytes())
     pool_input = None
     if args.index_pool:
@@ -361,9 +384,11 @@ def main():
             parser.error("指数目录缺少每日成分数、独立名单或交易日，请用 --evidence 重新导出")
         read_membership(raw)
         pool_input = raw, manifest
-        settings["membership"] = "csi300_membership_intervals.csv"
+        if args.dataset and index_identity(settings) and info["index"] != index_identity(settings):
+            parser.error("成分清单的指数与 --dataset 配置不同")
+        settings["membership"] = MEMBERSHIP
         settings["index_membership"] = info["index"]
-        settings["reference_hs300"] = settings.get("reference_hs300", False) and info["index"] == "000300.XSHG"
+        settings.pop("reference_hs300", None)
     if args.symbols:
         fixed_settings(settings, args.start, args.end)
         if args.action == "reproduce" and args.holdout_start:
@@ -382,11 +407,7 @@ def main():
     default_cache = LOCAL / "datasets" / args.dataset / "inputs" if args.dataset else LOCAL / "cache"
     cache = (args.cache or default_cache).resolve()
     model = args.model_src.resolve()
-    if args.action == "compare":
-        result = compare(args.baseline, args.output)
-        print(json.dumps(result, ensure_ascii=False, indent=2))
-        return int(any(item["differences"] for item in result.values()))
-    if args.action != "base" and not (model / "analysis/stock_model.py").is_file():
+    if args.action not in ("base", "collect-membership") and not (model / "analysis/stock_model.py").is_file():
         raise FileNotFoundError(model / "analysis/stock_model.py")
     env = dict(os.environ, DATASET_CONFIG=str(config), DATASET_MODEL_SRC=str(model),
                PYTHONPATH=os.pathsep.join((str(model), str(ROOT / "pipeline"), str(LOCAL / "vendor"))),
@@ -398,9 +419,18 @@ def main():
         for day in args.date:
             if date.fromisoformat(day).isoformat() != day:
                 parser.error("成分快照日期需使用 YYYY-MM-DD 格式")
-        env["DATASET_WORK"] = str(cache)
-        env["DATASET_REFRESH"] = "1" if args.refresh else "0"
-        run("fetch-hs300-snapshots.py", env, *args.date)
+        from index_pool import resolve
+        from pipeline.index_snapshots import collect_snapshots
+
+        try:
+            identity = index_identity(settings)
+            if not identity:
+                raise ValueError("采集成分快照需要配置 index_membership")
+            pack = resolve(identity, ROOT.parent / "stock_robot/data/index_mapping.csv")
+            output = collect_snapshots(settings, cache, args.date, pack, refresh=args.refresh, offline=args.offline)
+        except (OSError, ValueError, RuntimeError) as error:
+            parser.error(str(error))
+        print(output)
         return 0
     if args.action == "collect":
         codes = required_codes(cache, settings, pool_input)
@@ -457,7 +487,7 @@ def main():
                 parser.error("--score-config 须包含 thresholds 对象")
             settings.update(overrides)
         if "thresholds" not in settings:
-            settings["thresholds"] = json.loads((ROOT / "config/hs300.json").read_bytes())["thresholds"]
+            settings["thresholds"] = definitions["scoring_thresholds"]
         thresholds = settings["thresholds"]
         if not isinstance(thresholds, dict) or any(
             type(thresholds.get(name)) not in (int, float) for name in ("attack", "watch")
@@ -535,14 +565,14 @@ def main():
         started = perf_counter()
         write_json(work / "sources.json", {"inputs": folder_manifest(work)})
         elapsed["source_hashes"] = round(perf_counter() - started, 3)
-        for stage in ("build-hs300-daily-candidates.py", "build-base.py"):
+        for stage in STAGES[:2]:
             started = perf_counter()
             run(stage, env, offline=True)
             elapsed[stage] = round(perf_counter() - started, 3)
         database = (work / DB_NAME).rename(work / "base.sqlite")
         with closing(read_db(database)) as db:
             coverage = dict(db.execute("SELECT horizon,count(*) FROM price_samples GROUP BY horizon"))
-        observed = json.loads((work / "hs300-daily-candidates-manifest.json").read_bytes())["last_observed_quote"]
+        observed = json.loads((work / CANDIDATES_MANIFEST).read_bytes())["last_observed_quote"]
         manifest = {"kind": "base", "settings": settings, "stage_seconds": elapsed, "staging": staged,
                     "last_observed_quote": observed,
                     "database_sha256": fingerprint(database), "training_rows_by_horizon": coverage,
@@ -580,8 +610,6 @@ def main():
             concurrency = score(work, env, args.cpu_workers, args.score_workers)
             elapsed["score"] = round(perf_counter() - started, 3)
     database = work / DB_NAME
-    if settings.get("fixed_pool"):
-        database = database.rename(work / "training.sqlite")
     with closing(read_db(database)) as db:
         if db.execute("PRAGMA quick_check").fetchone() != ("ok",):
             raise ValueError("SQLite 完整性检查失败")
@@ -595,7 +623,7 @@ def main():
     if args.base:
         observed = base_manifest.get("last_observed_quote")
     else:
-        observed = json.loads((work / "hs300-daily-candidates-manifest.json").read_bytes())["last_observed_quote"]
+        observed = json.loads((work / CANDIDATES_MANIFEST).read_bytes())["last_observed_quote"]
     manifest = {"settings": settings, "eligible": eligible, "database_sha256": fingerprint(database),
                 "last_observed_quote": observed,
                 "python": sys.version, "model_src": str(model),
@@ -603,7 +631,7 @@ def main():
                 "dependencies": {name: metadata.version(name) for name in
                                  ("akshare", "numpy", "pandas", "pydantic", "PyYAML")},
                 "source_manifest_sha256": fingerprint(work / "sources.json"),
-                "release_audit_sha256": fingerprint(work / "hs300-daily-interface-release-audit.json")}
+                "release_audit_sha256": fingerprint(work / RELEASE_AUDIT)}
     if not settings.get("holdout_start"):
         manifest["training_rows_by_horizon"] = manifest.pop("eligible")
     if settings.get("fixed_pool"):

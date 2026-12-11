@@ -11,13 +11,13 @@ from analysis.financial import FinancialAnalyzer
 from analysis.stock_model import load_stock_scoring_config, stock_model_identity
 from data.a_financial_sources import _model, _number
 from data.schemas import AnalysisContext, DimensionSufficiency, SufficiencyLevel
-
+from dataset_layout import DATABASE
 from financial_evidence import FinancialEvidence
 from financial_periods import disclosed_periods
 from settings import ROOT as root
 from settings import SETTINGS, scoring_thresholds
 
-target = root / "hs300-daily-interface-candidates.sqlite"
+target = root / DATABASE
 source = "东方财富财报"
 loader = ConfigLoader()
 analyzer = FinancialAnalyzer()
