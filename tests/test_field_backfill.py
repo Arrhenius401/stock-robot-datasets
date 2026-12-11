@@ -6,7 +6,11 @@ from datetime import date
 
 import pytest
 
-from pipeline.field_backfill import FieldValue, backfill, open_feature_snapshot
+from stock_datasets.snapshots.backfill import (
+    FieldValue,
+    backfill,
+    open_feature_snapshot,
+)
 
 FIRST = date(2025, 1, 2)
 SECOND = date(2025, 1, 3)

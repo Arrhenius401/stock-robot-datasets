@@ -8,7 +8,12 @@ from multiprocessing import get_context
 from pathlib import Path
 from unittest.mock import patch
 
-from pipeline.concurrency import balanced_batches, initialize_worker, score_budget, usable_cpus
+from stock_datasets.runtime.concurrency import (
+    balanced_batches,
+    initialize_worker,
+    score_budget,
+    usable_cpus,
+)
 
 
 class ConcurrencyTests(unittest.TestCase):
@@ -30,7 +35,7 @@ class ConcurrencyTests(unittest.TestCase):
 
     def test_global_budget_and_legacy_override(self):
         rows = dict.fromkeys(range(12), 3000)
-        with patch("pipeline.concurrency.usable_cpus", return_value=(4, "test")):
+        with patch("stock_datasets.runtime.concurrency.usable_cpus", return_value=(4, "test")):
             self.assertEqual(score_budget("auto", None, rows)["workers"], 3)
             self.assertEqual(score_budget("2", "8", rows)["workers"], 2)
             self.assertEqual(score_budget("16", "auto", rows)["workers"], 3)
@@ -48,7 +53,7 @@ class ConcurrencyTests(unittest.TestCase):
     def test_spawned_worker_stays_offline_across_batches(self):
         with ProcessPoolExecutor(
             max_workers=1, mp_context=get_context("spawn"), initializer=initialize_worker,
-            initargs=({"PYTHONPATH": str(Path(__file__).resolve().parents[1] / "pipeline")},),
+            initargs=({"PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},),
         ) as pool:
             worker = pool.submit(os.getpid).result(timeout=20)
             self.assertNotEqual(worker, os.getpid())

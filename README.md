@@ -68,6 +68,14 @@ validation = load_model_samples(database, start=boundary, horizons=horizons)
 
 在仓库根目录、安装了 Stock Robot 的 Python 环境中运行。Windows 可直接使用 `../stock_robot/.venv/Scripts/python.exe`。综合评分默认选择 `local/model/src`，没有时使用已安装模型；需要指定版本时传 `--model-src ../stock_robot/src`。[主仓环境说明](https://github.com/Arrhenius401/stock_robot/blob/main/docs/开发与维护.md)
 
+代码采用 `src/stock_datasets/` 包布局。首次使用或切换到此版本后，在已有项目环境中执行一次可编辑安装，使测试和工作进程都能导入同一份源码。本机使用已有的 uv：
+
+```text
+uv pip install --python ../stock_robot/.venv/Scripts/python.exe -e . --no-deps --no-build-isolation
+```
+
+已有 pip 的环境也可运行 `python -m pip install -e . --no-deps --no-build-isolation`。这里复用已准备好的 Stock Robot 和采集依赖，不升级环境。两个根目录脚本继续作为兼容命令入口；快照中的入口优先加载其归档源码，无须将每份快照重新安装到环境中。
+
 构建2022—2024年的创业板指综合集：
 
 ```text
@@ -219,12 +227,12 @@ python dataset.py reproduce --config "原构建目录/snapshot/fixed-config.json
 <details>
 <summary>给现有快照回填字段</summary>
 
-实现 `FieldSource.load(snapshot, code, days)`，再调用 `backfill()`。适配器每次收到只读连接、一只股票和该股的目标观察日。返回 `FieldValue(day, value, available_on)`，缺值时省略该日。日期使用 Python 的 `date`，值可以是整数、有限浮点数或文本。若数据在收盘后才发布，`available_on` 填下一次可用的观察日。重复日期、越界、尚不可用的值或取数异常会回滚当次写入。 [接口定义](pipeline/field_backfill.py)
+实现 `FieldSource.load(snapshot, code, days)`，再调用 `backfill()`。适配器每次收到只读连接、一只股票和该股的目标观察日。返回 `FieldValue(day, value, available_on)`，缺值时省略该日。日期使用 Python 的 `date`，值可以是整数、有限浮点数或文本。若数据在收盘后才发布，`available_on` 填下一次可用的观察日。重复日期、越界、尚不可用的值或取数异常会回滚当次写入。 [接口定义](src/stock_datasets/snapshots/backfill.py)
 
 ```python
 from pathlib import Path
 
-from pipeline.field_backfill import backfill
+from stock_datasets.snapshots.backfill import backfill
 
 coverage = backfill(
     Path("path/to/snapshot.sqlite"),
@@ -242,7 +250,7 @@ print(coverage.filled_rows, coverage.target_rows, coverage.missing_rows)
 读取时用 `open_feature_snapshot()` 校验快照摘要和字段版本。缺失字段保留为空。基础库查询可以改用 `price_samples`。
 
 ```python
-from pipeline.field_backfill import open_feature_snapshot
+from stock_datasets.snapshots.backfill import open_feature_snapshot
 
 field, version = "example_field", "v1"
 with open_feature_snapshot(
@@ -258,5 +266,25 @@ with open_feature_snapshot(
 ```
 
 </details>
+
+## 维护代码
+
+`dataset.py` 和 `index_pool.py` 只加载CLI，业务代码位于 `src/stock_datasets/`：
+
+| 目录或文件 | 修改什么行为时查这里 |
+|---|---|
+| `cli.py`、`config.py` | 参数解析、用户交互、项目位置和显式运行上下文 |
+| `workflows/` | 构建、采集、计算阶段编排、冻结、恢复及复现的执行顺序 |
+| `universe/` | 指数识别、股票池文件、成员区间和交易日历 |
+| `sources/` | BaoStock、东方财富、成分及行业来源请求，缓存和采集覆盖 |
+| `compute/` | 观察记录、事实、财务、规则评分、标签和证据修复 |
+| `quality/` | 缺口、排除说明、评分及标签审计 |
+| `snapshots/` | 文件摘要、输入和源码归档、清单、登记、比较及字段回填 |
+| `exports/` | 宽表查询、CSV/XLSX写入及数据集页面生成 |
+| `runtime/` | 原子写入、资源锁、工作进程、并发和离线限制 |
+
+工作流组合这些模块，业务模块通过参数接收资料并返回结果。计算阶段使用 `RunContext` 显式接收输入目录、模型和配置，普通导入不会读取任务文件或执行阶段。环境变量协议只在工作进程入口转换成上下文。评分工作进程直接调用计算模块。
+
+新快照归档 `src/`、配置及两个命令入口；旧快照继续执行其原有归档代码。读取、发布和恢复保留历史SQLite文件名及清单兼容。开发时使用同一项目环境运行 `python -m pytest tests`、Ruff和Pyright；`pyproject.toml` 声明源码包与依赖，`pyrightconfig.json` 维护类型检查范围。
 
 跨指数的项目约束见 [AGENTS.md](AGENTS.md)。

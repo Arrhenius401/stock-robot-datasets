@@ -5,14 +5,12 @@ from datetime import date
 
 import pytest
 
-from dataset import copy_verified_inputs
-from pipeline.dataset_release import AUDIT_NAME, fingerprint, new_range_gaps, publish
-from pipeline.label_maturity import (
-    calendar_document,
-    label_calendar,
-    write_label_maturity,
-)
-from pipeline.snapshot_comparison import compare
+from stock_datasets.compute.labels import write_label_maturity
+from stock_datasets.quality.coverage import new_range_gaps
+from stock_datasets.snapshots.catalog import AUDIT_NAME, publish
+from stock_datasets.snapshots.comparison import compare
+from stock_datasets.snapshots.files import copy_verified_inputs, fingerprint
+from stock_datasets.universe.calendar import calendar_document, label_calendar
 
 
 def test_label_calendar_distinguishes_missing_quotes_and_pending_maturity(tmp_path):
@@ -128,7 +126,7 @@ def test_pending_label_and_suspension_do_not_hide_missing_fields(tmp_path):
 
 
 def test_first_release_uses_index_from_dataset_registry(tmp_path, monkeypatch):
-    from pipeline import dataset_release
+    from stock_datasets.snapshots import catalog as dataset_release
 
     monkeypatch.setattr(dataset_release, "registry", lambda: {
         "datasets": {"third-index": {"index": "399006.XSHE", "name": "创业板指"}},

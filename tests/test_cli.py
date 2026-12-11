@@ -2,6 +2,7 @@
 
 import csv
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -13,6 +14,28 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_package_imports_without_task_environment_or_side_effects(tmp_path):
+    # 同时防止模块导入时读取任务配置、创建产物或触发网络请求。
+    environment = {key: value for key, value in os.environ.items()
+                   if not key.startswith(("DATASET_", "STOCK_ROBOT_"))}
+    script = """
+import importlib
+import pkgutil
+import sys
+import stock_datasets
+def offline(event, args):
+    if event in {'socket.connect', 'socket.getaddrinfo', 'socket.sendto'}:
+        raise AssertionError('Package imports must not request external data')
+sys.addaudithook(offline)
+for module in pkgutil.walk_packages(stock_datasets.__path__, stock_datasets.__name__ + '.'):
+    importlib.import_module(module.name)
+"""
+    result = subprocess.run([sys.executable, "-I", "-B", "-c", script], cwd=tmp_path,
+                            env=environment, capture_output=True, text=True, timeout=30, check=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert list(tmp_path.iterdir()) == []
 
 
 def write_json(path, payload):
@@ -147,7 +170,7 @@ def test_gaps_require_yes_and_exports_keep_codes_nulls_and_acceptance(tmp_path, 
             assert rows[1][0].value == "000001"
             assert rows[1][0].data_type == "s"
             workbook.close()
-    from pipeline.dataset_release import verify_snapshot
+    from stock_datasets.snapshots.verification import verify_snapshot
 
     database = tmp_path / entry["database"]
     with closing(sqlite3.connect(database)) as db, db:
@@ -174,6 +197,25 @@ def test_comprehensive_scores_and_labels_cover_before_and_after_membership(tmp_p
     replay = cli(tmp_path, "reproduce", "--snapshot", str((tmp_path / entry["database"]).parent), timeout=180)
     assert replay.returncode == 0, replay.stdout + replay.stderr
     assert "Reproduction verified" in replay.stdout
+    snapshot = (tmp_path / entry["database"]).parent
+    base_output = tmp_path / "legacy-base"
+    base = subprocess.run([sys.executable, str(ROOT / "dataset.py"), "base", "--config",
+                           str(snapshot / "build-config.json"), "--cache", str(snapshot),
+                           "--output", str(base_output)], cwd=ROOT, capture_output=True,
+                          text=True, encoding="utf8", timeout=90, check=False)
+    assert base.returncode == 0, base.stdout + base.stderr
+    base_snapshot = next(path for path in base_output.iterdir() if path.is_dir())
+    score_output = tmp_path / "legacy-scores"
+    scored = subprocess.run([sys.executable, str(ROOT / "dataset.py"), "score", "--base", str(base_snapshot),
+                             "--model-src", str(snapshot / "model-source"), "--output", str(score_output),
+                             "--cpu-workers", "2", "--score-workers", "2"], cwd=ROOT,
+                            capture_output=True, text=True, encoding="utf8", timeout=90, check=False)
+    assert scored.returncode == 0, scored.stdout + scored.stderr
+    score_snapshot = next(path for path in score_output.iterdir() if path.is_dir())
+    manifest = json.loads((score_snapshot / "manifest.json").read_bytes())
+    assert manifest["concurrency"]["workers"] == 2
+    assert all(Path(batch["source"]).is_relative_to(score_snapshot / "builder-source/src")
+               for batch in manifest["concurrency"]["batches"])
 
 
 @pytest.mark.parametrize(("index", "size"), [("000300", 300), ("H30269", 50)])
@@ -237,7 +279,8 @@ def test_current_membership_is_frozen_until_explicit_refresh(tmp_path, inputs):
 
 def test_interrupted_build_resumes_committed_sources(tmp_path, inputs, monkeypatch):
     import dataset
-    from pipeline import managed_build
+    from stock_datasets.workflows import collect as collection_steps
+    from stock_datasets.workflows import execution as managed_build
 
     cache, pool = inputs
     arguments = ["dataset.py", "build", "--symbols", str(pool), "--start", "2024-01-02", "--end", "2024-01-05",
@@ -257,7 +300,7 @@ def test_interrupted_build_resumes_committed_sources(tmp_path, inputs, monkeypat
     def repeated_reference(*args, **kwargs):
         raise AssertionError("A completed source must be reused on resume.")
 
-    monkeypatch.setattr(managed_build, "collect_reference", repeated_reference)
+    monkeypatch.setattr(collection_steps, "collect_reference", repeated_reference)
     assert dataset.main() == 0
     entry = current_entry(tmp_path)
     assert entry["status"] == "ready"
@@ -265,7 +308,7 @@ def test_interrupted_build_resumes_committed_sources(tmp_path, inputs, monkeypat
 
 @pytest.mark.parametrize("kind", ["csv", "xlsx"])
 def test_export_parts_are_complete_and_text_is_not_evaluated(tmp_path, monkeypatch, kind):
-    from pipeline import dataset_export
+    from stock_datasets.exports import writers as dataset_export
 
     monkeypatch.setattr(dataset_export, "ROWS_PER_FILE", 2)
     with closing(sqlite3.connect(":memory:")) as db:
@@ -301,7 +344,8 @@ def test_incomplete_dataset_reads_newly_supplied_cache_data(tmp_path, inputs):
 
 def test_newly_verified_security_is_collected_in_the_same_resume(tmp_path, inputs, monkeypatch):
     import dataset
-    from pipeline import managed_build
+    from stock_datasets import cli as cli_entry
+    from stock_datasets.workflows import collect as collection_steps
 
     cache, pool = inputs
     listing = cache / "baostock-listing.json"
@@ -310,20 +354,20 @@ def test_newly_verified_security_is_collected_in_the_same_resume(tmp_path, input
     missing = cache / "daily/sh.600000.json"
     quote = json.loads(missing.read_bytes())
     missing.unlink()
-    reference, calendar = managed_build.collect_reference, managed_build.collect_calendar
-    monkeypatch.setattr(managed_build, "collect_reference", lambda directory, cache, **kwargs:
+    reference, calendar = collection_steps.collect_reference, collection_steps.collect_calendar
+    monkeypatch.setattr(collection_steps, "collect_reference", lambda directory, cache, **kwargs:
                         reference(directory, cache, offline=True))
-    monkeypatch.setattr(managed_build, "collect_calendar", lambda directory, cache, first, last, **kwargs:
+    monkeypatch.setattr(collection_steps, "collect_calendar", lambda directory, cache, first, last, **kwargs:
                         calendar(directory, cache, first, last, offline=True))
 
     def collect(pipeline, script, env, *args, **kwargs):
-        assert script == "fetch-daily.py"
+        assert script == "sources.prices"
         if "sh.600000" in env["DATASET_CODES"]:
             write_json(Path(env["DATASET_WORK"]) / "daily/sh.600000.json", quote)
         return 0
 
-    monkeypatch.setattr(managed_build, "run_script", collect)
-    monkeypatch.setattr(managed_build, "ask_acceptance", lambda report, work: not report["gap_count"])
+    monkeypatch.setattr(collection_steps, "run_script", collect)
+    monkeypatch.setattr(cli_entry, "ask_acceptance", lambda report, work: not report["gap_count"])
     monkeypatch.setattr(sys, "argv", ["dataset.py", "build", "--symbols", str(pool), "--start", "2024-01-02",
                                      "--end", "2024-01-05", "--type", "prices", "--cache", str(cache),
                                      "--output", str(tmp_path / "output"), "--catalog", str(tmp_path / "catalog.json")])
@@ -338,7 +382,7 @@ def test_newly_verified_security_is_collected_in_the_same_resume(tmp_path, input
 
 def test_interrupting_gap_confirmation_can_resume_again(tmp_path, inputs, monkeypatch):
     import dataset
-    from pipeline import managed_build
+    from stock_datasets import cli as cli_entry
 
     cache, pool = inputs
     payload = json.loads((cache / "daily/sz.000001.json").read_bytes())
@@ -353,9 +397,9 @@ def test_interrupting_gap_confirmation_can_resume_again(tmp_path, inputs, monkey
     def interrupted(*args):
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(managed_build, "ask_acceptance", interrupted)
+    monkeypatch.setattr(cli_entry, "ask_acceptance", interrupted)
     assert dataset.main() == 130
-    monkeypatch.setattr(managed_build, "ask_acceptance", lambda *args: True)
+    monkeypatch.setattr(cli_entry, "ask_acceptance", lambda *args: True)
     assert dataset.main() == 0
     assert current_entry(tmp_path)["status"] == "ready_with_gaps"
 
@@ -363,20 +407,21 @@ def test_interrupting_gap_confirmation_can_resume_again(tmp_path, inputs, monkey
 @pytest.mark.parametrize("phase", ["facts", "score_merge"])
 def test_partial_derived_tables_are_rebuilt_on_resume(tmp_path, inputs, monkeypatch, phase):
     import dataset
-    from pipeline import managed_build
+    from stock_datasets import cli as cli_entry
+    from stock_datasets.workflows import execution as managed_build
 
     cache, pool = inputs
     arguments = ["dataset.py", "build", "--symbols", str(pool), "--start", "2024-01-02", "--end", "2024-01-05",
                  "--offline", "--cache", str(cache), "--output", str(tmp_path / "output"),
                  "--catalog", str(tmp_path / "catalog.json"), "--cpu-workers", "2", "--score-workers", "2"]
     monkeypatch.setattr(sys, "argv", arguments)
-    monkeypatch.setattr(managed_build, "ask_acceptance", lambda *args: True)
+    monkeypatch.setattr(cli_entry, "ask_acceptance", lambda *args: True)
     original = managed_build.run_script
     failed = False
 
     def partial_write(pipeline, script, env, *args, **kwargs):
         nonlocal failed
-        expected = "build-base.py" if phase == "facts" else "build_worker.py"
+        expected = "compute.facts" if phase == "facts" else "compute.scores"
         if script == expected and not failed:
             failed = True
             with closing(sqlite3.connect(Path(env["DATASET_WORK"]) / "training.sqlite")) as db, db:

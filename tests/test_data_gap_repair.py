@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from pipeline.data_gap_repair import repair_industry_names, repair_snapshot
+from stock_datasets.compute.repairs import repair_industry_names, repair_snapshot
 
 
 def test_price_to_book_uses_published_equity_and_preserves_provider_values(tmp_path):

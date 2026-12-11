@@ -3,15 +3,19 @@ import sqlite3
 import unittest
 from hashlib import sha256
 
-from pipeline.index_snapshots import collect_snapshots
-from pipeline.membership import (
+from stock_datasets.sources.indices.sina import parse_history
+from stock_datasets.sources.indices.snapshots import collect_snapshots
+from stock_datasets.sources.quote_retry import (
+    EofAwareSocket,
+    RetryableQuoteError,
+    query_with_retry,
+)
+from stock_datasets.universe.membership import (
     audit_membership,
     calendar_days,
     read_membership,
     validate_days,
 )
-from pipeline.quote_retry import EofAwareSocket, RetryableQuoteError, query_with_retry
-from pipeline.sina_membership import parse_history
 
 
 def test_snapshot_uses_requested_index_and_verified_inputs(tmp_path):
