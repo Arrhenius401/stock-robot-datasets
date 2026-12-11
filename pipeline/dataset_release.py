@@ -7,6 +7,7 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from typing import Any
 
 from .collection_cache import collection_lock
 from .dataset_layout import RELEASE_AUDIT, artifact, index_identity, registry
@@ -107,16 +108,15 @@ def new_range_gaps(database, previous_start=None, previous_end=None, previous=No
         }).fetchall()
     return [dict(zip(("code", "day", "horizon", "field", "reason"), row)) for row in gaps]
 
-def publish(catalog, index, database):
-    catalog = catalog.resolve(strict=True)
+
+def verify_snapshot(database, *, require_release=True):
     database = database.resolve(strict=True)
     directory = database.parent
     manifest_file = directory / "manifest.json"
     manifest = json.loads(manifest_file.read_bytes())
-    settings = manifest["settings"]
     audit_file = artifact(directory, RELEASE_AUDIT)
     audit = json.loads(audit_file.read_bytes())
-    if audit.get("release_ready") is not True or audit.get("release_blockers"):
+    if require_release and (audit.get("release_ready") is not True or audit.get("release_blockers")):
         raise ValueError(f"发布审计未通过：{audit.get('release_blockers')}")
     actual_sha = fingerprint(database)
     if actual_sha != manifest["database_sha256"] or fingerprint(audit_file) != manifest.get("release_audit_sha256"):
@@ -127,6 +127,8 @@ def publish(catalog, index, database):
     inputs = json.loads(sources.read_bytes())
     verify_inputs(directory, inputs["inputs"])
     verify_inputs(directory / "model-source", inputs["model_files"])
+    if builder_files := inputs.get("builder_files"):
+        verify_inputs(directory / "builder-source", builder_files)
     with closing(read_db(database)) as db:
         if db.execute("PRAGMA quick_check").fetchone() != ("ok",):
             raise ValueError("候选库 SQLite 完整性检查失败")
@@ -134,13 +136,26 @@ def publish(catalog, index, database):
         installed = {name for (name,) in db.execute("SELECT name FROM sqlite_schema")}
         if not required <= installed:
             raise ValueError("候选库缺少训练记录或标签到期结构")
+    return manifest, audit, actual_sha
+
+
+def publish(catalog, index, database, *, restore_sha=None):
+    catalog = catalog.resolve(strict=restore_sha is None)
+    database = database.resolve(strict=True)
+    manifest_file = database.parent / "manifest.json"
+    manifest, audit, actual_sha = verify_snapshot(database)
+    settings = manifest["settings"]
+    if restore_sha and actual_sha != restore_sha.lower():
+        raise ValueError("待恢复快照与归档登记的 SHA-256 不一致")
 
     with collection_lock(catalog.parent, f"publish-{catalog.name}"):
-        document = json.loads(catalog.read_bytes())
+        document: dict[str, Any] = json.loads(catalog.read_bytes()) if catalog.is_file() else {"datasets": []}
         matches = [item for item in document["datasets"] if item["index"] == index]
         if len(matches) > 1:
             raise ValueError(f"快照目录中的数据集标识重复：{index}")
         if matches:
+            if restore_sha:
+                raise ValueError(f"快照目录已有数据集 {index}，更新数据请使用 publish")
             entry = matches[0]
             previous = (catalog.parent / entry["database"]).resolve(strict=True)
             previous_manifest = json.loads((catalog.parent / entry["manifest"]).read_bytes())
@@ -164,14 +179,14 @@ def publish(catalog, index, database):
             gaps = new_range_gaps(database, entry["start"], entry["end"], previous)
         else:
             definition = registry()["datasets"].get(index)
-            if not definition or definition["index"] != settings.get("index_membership"):
+            if not definition or definition["index"] != index_identity(settings):
                 raise ValueError(f"请先登记数据集的配置和对应指数：{index}")
-            if audit.get("pool_validation", {}).get("index") != definition["index"]:
+            if not restore_sha and audit.get("pool_validation", {}).get("index") != definition["index"]:
                 raise ValueError("首次发布需要经过验收的指数成分清单")
             entry = {"index": index, "name": definition["name"]}
             document["datasets"].append(entry)
             regressions = {}
-            gaps = new_range_gaps(database)
+            gaps = [] if restore_sha else new_range_gaps(database)
         if regressions or gaps:
             report = {"coverage_regressions": regressions, "new_range_gaps": gaps}
             raise ValueError(f"候选库有数据退化或未解释缺口：{json.dumps(report, ensure_ascii=False)}")
@@ -180,7 +195,7 @@ def publish(catalog, index, database):
             "database": Path(os.path.relpath(database, catalog.parent)).as_posix(),
             "manifest": Path(os.path.relpath(manifest_file, catalog.parent)).as_posix(),
             "database_sha256": actual_sha,
-            "version": directory.name,
+            "version": database.parent.name,
             "start": settings["start"],
             "end": settings["end"],
             "horizons": settings["horizons"],

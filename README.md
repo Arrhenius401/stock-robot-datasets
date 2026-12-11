@@ -149,7 +149,19 @@ python dataset.py docs
 
 发布核验输入、审计和数据覆盖。检查会列出未解释缺口的股票、日期、字段和适用期限。停牌只解释相应价格缺失，标签待到期只解释对应的收益缺失。新增观察日、新期限和刚到期的收益都参加检查。检查通过后，再运行 `docs` 更新数据集页面。首次发布时，目录清单须已存在，可用 `{"datasets":[]}` 初始化。仍被实验或回填特征库引用的旧快照应保留。
 
-复现自选股票池时，使用该次构建的输入和冻结模型源码。
+换机器时复制整个已发布快照目录，并从原目录清单取出对应的 `database_sha256`。在新位置运行以下命令登记，目录清单缺失时会创建。恢复会校验 SQLite、审计、输入和归档代码。
+
+```text
+python dataset.py restore --dataset hs300 --snapshot "已发布快照目录" --sha256 "原登记的数据库SHA-256"
+```
+
+新快照保存冻结输入、评分源码和实际使用的数据仓脚本，清单同时记录构建代码的 Git 提交。安装与该次构建匹配的依赖后，可以直接离线复现。
+
+```text
+python dataset.py reproduce --snapshot "原构建目录" --output "复现输出目录"
+```
+
+复现旧版自选股票池时，可显式指定该次构建的输入和冻结模型源码。
 
 ```text
 python dataset.py reproduce --config "原构建目录/snapshot/fixed-config.json" --cache "原构建目录/snapshot" --baseline "原构建目录/training.sqlite" --model-src "原构建目录/model-source"

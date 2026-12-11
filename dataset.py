@@ -43,7 +43,7 @@ from pipeline.dataset_layout import (
     membership_file,
     registry,
 )
-from pipeline.dataset_release import fingerprint, publish
+from pipeline.dataset_release import fingerprint, publish, verify_snapshot
 from pipeline.fixed_pool import fixed_settings, prepare_pool, supplement_industry
 from pipeline.membership import read_membership
 from pipeline.price_samples import create_price_views
@@ -80,14 +80,53 @@ def write_json(path, value):
 
 def run(stage, env, *args, offline=False):
     print(stage, flush=True)
-    script = str(ROOT / "pipeline" / stage)
+    pipeline = Path(env.get("DATASET_PIPELINE", str(ROOT / "pipeline")))
+    script = str(pipeline / stage)
     command = [sys.executable, "-X", "utf8"]
     if offline:
-        command += [str(ROOT / "pipeline" / "offline.py")]
+        command += [str(pipeline / "offline.py")]
     subprocess.run(
         [*command, script, *args],
         env=env, check=True, cwd=ROOT,
     )
+
+
+def freeze_builder(work, env):
+    directory = work / "builder-source"
+    directory.mkdir()
+    for name in ("dataset.py", "index_pool.py"):
+        shutil.copy2(ROOT / name, directory / name)
+    for name in ("pipeline", "config"):
+        shutil.copytree(ROOT / name, directory / name, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    receipt = ROOT / "builder-revision.json"
+    if receipt.is_file():
+        shutil.copy2(receipt, directory / receipt.name)
+    else:
+        revision = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True, check=False,
+        ) if shutil.which("git") else None
+        write_json(directory / receipt.name, {
+            "git_commit": revision.stdout.strip() if revision and revision.returncode == 0 else None,
+        })
+    env["DATASET_PIPELINE"] = str(directory / "pipeline")
+    return folder_manifest(directory)
+
+
+def replay_build(directory, output, cpu_workers):
+    directory = directory.resolve(strict=True)
+    database = artifact(directory, DATABASE)
+    verify_snapshot(database, require_release=False)
+    builder = directory / "builder-source" / "dataset.py"
+    if not builder.is_file():
+        raise ValueError("此快照未归档构建脚本，请使用历史版本的构建命令复现")
+    command = [
+        sys.executable, "-B", str(builder), "reproduce",
+        "--frozen-input", str(directory), "--baseline", str(database), "--output", str(output.resolve()),
+        "--model-src", str(directory / "model-source"),
+    ]
+    if cpu_workers:
+        command.extend(("--cpu-workers", cpu_workers))
+    return subprocess.run(command, cwd=ROOT, check=False).returncode
 
 
 def prepare_score_shards(database, work, batches):
@@ -287,10 +326,13 @@ def copy_verified_inputs(base, work, inputs):
 def main():
     definitions = registry()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["base", "score", "build", "reproduce", "compare", "collect", "collect-calendar", "collect-membership", "publish", "docs"])
+    parser.add_argument("action", choices=["base", "score", "build", "reproduce", "compare", "collect", "collect-calendar", "collect-membership", "publish", "restore", "docs"])
     parser.add_argument("--catalog", type=Path, help="publish 或 docs 使用的快照目录 JSON")
     parser.add_argument("--dataset", help="选择数据集的当前配置或发布目标")
     parser.add_argument("--candidate", type=Path, help="publish 使用的候选 SQLite 文件")
+    parser.add_argument("--snapshot", type=Path, help="restore 或 reproduce 使用的快照目录")
+    parser.add_argument("--sha256", help="恢复快照时填写原目录清单记录的数据库 SHA-256")
+    parser.add_argument("--frozen-input", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--base", type=Path, help="score 使用的基础构建目录")
     parser.add_argument("--score-config", type=Path, help="score 使用的规则设置 JSON，可覆盖 thresholds")
     parser.add_argument("--config", type=Path)
@@ -317,6 +359,21 @@ def main():
     args = parser.parse_args()
     if args.dataset and not re.fullmatch("[a-z0-9][a-z0-9-]*", args.dataset):
         parser.error("--dataset 需要小写数据集标识")
+    if args.action == "restore":
+        if not args.dataset or not args.snapshot or not args.sha256 or not re.fullmatch("[a-fA-F0-9]{64}", args.sha256):
+            parser.error("restore 需要 --dataset、--snapshot 和原目录清单中的 --sha256")
+        try:
+            entry = publish(args.catalog or LOCAL / "datasets/catalog.json", args.dataset,
+                            artifact(args.snapshot, DATABASE), restore_sha=args.sha256)
+        except (OSError, ValueError, KeyError, sqlite3.Error) as error:
+            parser.error(str(error))
+        print(json.dumps(entry, ensure_ascii=False, indent=2))
+        return 0
+    if args.action == "reproduce" and args.snapshot:
+        try:
+            return replay_build(args.snapshot, args.output, args.cpu_workers)
+        except (OSError, ValueError, KeyError, sqlite3.Error) as error:
+            parser.error(str(error))
     if args.action == "publish":
         if not args.dataset or not args.candidate:
             parser.error("publish 需要 --dataset 和 --candidate")
@@ -334,7 +391,12 @@ def main():
         print(f"已核对并生成 {count} 份数据集文档")
         return 0
     if args.catalog:
-        parser.error("--catalog 仅适用于 publish 或 docs")
+        parser.error("--catalog 仅适用于 publish、restore 或 docs")
+    if args.frozen_input:
+        if args.action != "reproduce":
+            parser.error("冻结输入只用于复现")
+        args.config = next(path for name in ("score-config.json", "build-config.json", "index-build-config.json", "snapshot/fixed-config.json")
+                           if (path := args.frozen_input / name).is_file())
     if args.cpu_workers not in (None, "auto") and not (args.cpu_workers.isascii() and args.cpu_workers.isdecimal() and int(args.cpu_workers) >= 1):
         parser.error("--cpu-workers 需要 auto 或正整数")
     if (args.action == "score") != bool(args.base):
@@ -414,6 +476,7 @@ def main():
                PYTHONPATH=os.pathsep.join((str(model), str(ROOT / "pipeline"), str(LOCAL / "vendor"))),
                PYTHONDONTWRITEBYTECODE="1", STOCK_ROBOT_INTERFACE_DATASET="1")
     env.pop("STOCK_ROBOT_RESCORE_CODES", None)
+    env.pop("DATASET_PIPELINE", None)
     env["DATASET_LEGACY_CALENDAR"] = "1" if args.action == "reproduce" else "0"
     if args.action == "collect-calendar":
         env.update(DATASET_WORK=str(cache), DATASET_REFRESH="1" if args.refresh else "0")
@@ -511,6 +574,11 @@ def main():
                 db.execute("DROP VIEW price_candidates")
                 db.execute("ALTER TABLE daily_samples DROP COLUMN split")
                 create_price_views(db, horizons)
+    elif args.frozen_input:
+        frozen = args.frozen_input.resolve(strict=True)
+        frozen_sources = json.loads((frozen / "sources.json").read_bytes())["inputs"]
+        staged = copy_verified_inputs(frozen, work, frozen_sources)
+        env["DATASET_CONFIG"] = str(work / config.relative_to(frozen))
     elif args.symbols:
         snapshot.mkdir()
         codes = prepare_pool(cache, snapshot, args.symbols, settings)
@@ -540,7 +608,7 @@ def main():
             frozen_config = work / "index-build-config.json"
             write_json(frozen_config, settings)
             env["DATASET_CONFIG"] = str(frozen_config)
-    if not args.base:
+    if not (args.base or args.frozen_input):
         evidence_path = args.repair_evidence or cache / "data-gap-evidence.json"
         industry_source = args.sw_industry_source or cache / "sw-industry-source"
         audit = {}
@@ -569,7 +637,9 @@ def main():
         write_json(work / "base-config.json", settings)
         env.update(DATASET_CONFIG=str(work / "base-config.json"), DATASET_WORK=str(work))
         started = perf_counter()
-        write_json(work / "sources.json", {"inputs": folder_manifest(work)})
+        input_hashes = folder_manifest(work)
+        builder_files = freeze_builder(work, env)
+        write_json(work / "sources.json", {"inputs": input_hashes, "builder_files": builder_files})
         elapsed["source_hashes"] = round(perf_counter() - started, 3)
         for stage in STAGES[:2]:
             started = perf_counter()
@@ -581,12 +651,13 @@ def main():
         observed = json.loads((work / CANDIDATES_MANIFEST).read_bytes())["last_observed_quote"]
         manifest = {"kind": "base", "settings": settings, "stage_seconds": elapsed, "staging": staged,
                     "last_observed_quote": observed,
+                    "builder_revision": json.loads((work / "builder-source/builder-revision.json").read_bytes()),
                     "database_sha256": fingerprint(database), "training_rows_by_horizon": coverage,
                     "source_manifest_sha256": fingerprint(work / "sources.json")}
         write_json(work / "manifest.json", manifest)
         write_json(output / (work.name + ".json"), {"database": str(database), "manifest": str(work / "manifest.json")})
         return 0
-    if not (args.base or args.symbols or pool_input):
+    if not (args.base or args.symbols or pool_input or args.frozen_input):
         effective_config = work / "build-config.json"
         write_json(effective_config, settings)
         env["DATASET_CONFIG"] = str(effective_config)
@@ -602,8 +673,9 @@ def main():
     shutil.copytree(model, frozen_model, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     source_hashes = folder_manifest(frozen_model)
     env["DATASET_MODEL_SRC"] = str(frozen_model)
-    env["PYTHONPATH"] = os.pathsep.join((str(frozen_model), str(ROOT / "pipeline"), str(LOCAL / "vendor")))
-    write_json(work / "sources.json", {"inputs": input_hashes, "model_files": source_hashes})
+    builder_files = freeze_builder(work, env)
+    env["PYTHONPATH"] = os.pathsep.join((str(frozen_model), env["DATASET_PIPELINE"], str(LOCAL / "vendor")))
+    write_json(work / "sources.json", {"inputs": input_hashes, "model_files": source_hashes, "builder_files": builder_files})
     elapsed["source_hashes"] = round(perf_counter() - started, 3)
     env["DATASET_WORK"] = str(work)
     concurrency = {}
@@ -634,6 +706,7 @@ def main():
                 "last_observed_quote": observed,
                 "python": sys.version, "model_src": str(model),
                 "model_revision": model_revision,
+                "builder_revision": json.loads((work / "builder-source/builder-revision.json").read_bytes()),
                 "dependencies": {name: metadata.version(name) for name in
                                  ("akshare", "numpy", "pandas", "pydantic", "PyYAML")},
                 "source_manifest_sha256": fingerprint(work / "sources.json"),

@@ -139,3 +139,17 @@ def test_first_release_uses_index_from_dataset_registry(tmp_path, monkeypatch):
         publish(catalog, "third-index", wrong)
     candidate = make_candidate(tmp_path / "new", 100, identity="399006.XSHE")
     assert publish(catalog, "third-index", candidate)["database"] == "new/training.sqlite"
+
+
+def test_restore_checks_archived_digest_and_can_create_catalog(tmp_path):
+    restored = make_candidate(tmp_path / "transferred", 100, identity="H30269.XSHG")
+    catalog = tmp_path / "missing-catalog" / "catalog.json"
+    with pytest.raises(ValueError, match="归档登记"):
+        publish(catalog, "h30269", restored, restore_sha="0" * 64)
+    assert not catalog.exists()
+    digest = fingerprint(restored)
+    result = publish(catalog, "h30269", restored, restore_sha=digest)
+    assert result["database"] == "../transferred/training.sqlite"
+    assert json.loads(catalog.read_bytes())["datasets"][0]["database_sha256"] == digest
+    with pytest.raises(ValueError, match="已有数据集"):
+        publish(catalog, "h30269", restored, restore_sha=digest)
